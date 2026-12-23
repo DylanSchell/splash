@@ -31,8 +31,10 @@ code? Start with [the tour](docs/tour.md).
   model through its interface headers alone, except engine assembly
   (`AneFfnModel`, `Bootstrap`, `DiskTier`, `NativeArguments`,
   `RuntimeResources`, `StreamedMemoryPlan`), the one part that builds the
-  concrete model. The model (`runtime/model/`: architectures, formats, weights
-  and the runtime that encodes commands), ops (`runtime/ops/`: operators and
+  concrete model. Image and video generation
+  (`runtime/diffusion/`) stands beside the engine, on the same model, ops and
+  kernels, and neither reaches the other. The model (`runtime/model/`:
+  architectures, formats, weights and the runtime that encodes commands), ops (`runtime/ops/`: operators and
   their kernel selection), and kernels (`runtime/metal/`, `*.metal`: Metal
   shaders and their ABI) follow.
 - `make architecture-check` enforces these; its exception lists only shrink.
