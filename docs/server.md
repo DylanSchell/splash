@@ -30,7 +30,8 @@ the GPU's programs then, which takes a couple of minutes
 ([Warmup and pipelines](internals.md#warmup-and-pipelines)). Splash packages, the prebuilt format of earlier
 releases, are no longer loaded ([Splash packages](models.md#splash-packages)). Public
 repositories need no login; private or gated ones need `HF_TOKEN` or `hf auth login`, and a gated
-one its terms accepted on its Hub page. A model's files download one at a time
+one its terms accepted on its Hub page. An `HF_ENDPOINT` on another computer gets no token
+unless it is `https`. A model's files download one at a time
 over Xet, Hugging Face's storage, which fetches each over many connections; a
 Xet download that fails, as when Hugging Face answers 429 Too Many Requests, or
 that trickles in at under 50 KB/s for a minute before 256 MB of a file have
@@ -199,9 +200,9 @@ Zsh after `compinit`, or `install/completions/splash.fish` for fish.
 
 Completion suggests commands, the models in `install/suggested-models.tsv`
 (the list the desktop app offers too) and installed models, a GGUF's
-`OWNER/REPO:VARIANT` included, without network access. It also completes local
-paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
-`--chat-template-file`.
+`OWNER/REPO:VARIANT` included, without network access, and for
+[`splash generate`](generate.md) the models it runs. It also completes the
+local paths of the options that take one, such as `--model-dir`.
 
 ## Server configuration
 
@@ -246,6 +247,8 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | Where `--persistent-cache` keeps its files; needs `--persistent-cache`. |
 | `--served-model-name` | None | Additional model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
 | `--announce-served-name` | Off | Report the first `--served-model-name` in responses; needs `--served-model-name`. |
+| `--generation` | Off | Also make [images and videos](api.md#images-and-videos) over the API, one at a time, with the installed models of [`splash generate`](generate.md). |
+| `--generation-adapters` | None | The folder of the `.safetensors` LoRAs that a request for an image or a video may name; needs `--generation`. |
 | `--sampling-default` | None (the served family's published `temperature`, `top_p` and `top_k`; the neutral value for the rest) | Value of a sampling field that a request leaves out; repeatable, e.g. `temperature=0.6`. See [sampling](api.md#sampling). |
 | `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off. See [default reasoning effort](#default-reasoning-effort). |
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). The desktop app's Thinking menu offers the efforts the installed model's own chat template tells apart, with its default named, as its installation recorded them (`reasoning` in its `model.json`, what `/v1/models` reports). |
@@ -262,7 +265,7 @@ paths for `--model-dir`, `--draft-model`, `--mmproj`, `--lora` and
 | `--decode-share` | `0.5` | Decode time owed per unit of prefill time while other requests generate. Under a backlog of prompts and streams, decode gets about SHARE / (1 + SHARE) of the GPU's time, a third at the default, and more where one decode cycle takes longer than the time a unit owes it, as with many requests: up to about half, as `--decode-gap` bounds a cycle beside a waiting prompt. Under closed-loop load, where clients send their next request once the last is answered, that is no cap on throughput, which follows from the requests answered and their prompts' rows. A request waiting for memory on its way back is owed decode time too, and the prompt's next unit waits for that memory until its last unit has ended for as long as it took, at most `--decode-gap`. Higher keeps their output faster during a long prompt and slows that prompt; `0` alternates one command each. It also counts in how long later arrivals may keep a prompt waiting (`--decode-gap`). |
 | `--decode-gap` | `500` | The longest a prompt's prefill runs at once while requests of its priority or a higher one generate, in whole milliseconds from 1 to 30,000. Their wait between two token events stays within about that and one decode cycle, which keeps within it too while such a prompt waits. Lower keeps their output smoother and slows that prompt. See [prompts beside running requests](#prompts-beside-running-requests). |
 | `--gpu-share` | `100` | The target share of GPU time, a whole percent from 50 to 100. Below 100 each prefill or decode command owes a pause of its duration times `(100 / PERCENT − 1)`. Once the commands owe 50 ms, the engine holds admission and planning back for all they owe. A command's time runs from its plan to its end, including waits for the server's masks or the SSD cache's reads. A draft-ahead tail can still run as a pause begins. 75 decodes at 70-75% of the speed at 100 and 50 at 44-50%; the GPU's power falls as much, and a MacBook Pro's fans slow by a third and by almost half. It refuses less than 50, which already halves the GPU's power. `POST /v1/gpu-share` changes it while the server runs, and `/status` reports it and the time the engine waited (`gpu_share`). See [GPU share](internals.md#gpu-share). |
-| `--disable-ane` | Off | Prefill on the GPU alone. By default, a dense model can also use the Neural Engine for long prompts when that is faster. A [LoRA adapter](models.md#lora-adapters) that changes any dense FFN projection keeps prefill on the GPU. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
+| `--disable-ane` | Off | Prefill on the GPU alone. By default, a dense model can also use the Neural Engine for long prompts when that is faster. A [LoRA adapter](models.md#lora-adapters) that changes any dense FFN projection keeps prefill on the GPU. An image or a video has [its own](api.md#images-and-videos). See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--recalibrate-ane` | Off | Calibrate the Neural Engine's share of long prompts again at this start instead of taking the one this Mac kept, as after a start beside another client of the Neural Engine; needs the Neural Engine, which `--disable-ane` turns off. See [Neural Engine prefill](internals.md#neural-engine-prefill). |
 | `--activations` | `auto`; Inkling-2: `bf16` | On M5 and later Macs `auto` rounds activations to int8 in prompt chunks of more than 64 rows, in attention over INT8 KV, and while some Muse Glimmer files and, on an M5, Ternary-Bonsai write. `bf16` avoids that loss of precision: choose it for evaluations, for bf16 parity, or beside a LoRA adapter on Muse Glimmer's attention. Inkling-2 reads prompts faster with `auto`, less exactly. See [activation precision](#activation-precision). |
 | `--loop-adapter` | none | A looped Qwen4 adapter's folder, `loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors` as [Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) ships them (its `mlx/default_t2` or `mlx/default_t3`), local or as `OWNER/REPO:FOLDER`, fetched at start: the target runs the loop the manifest names, its middle layers two or three times a token. Qwen4-35B-A3B alone; see [loop adapters](models.md#loop-adapters). |
@@ -451,10 +454,11 @@ origin. With `'*'` every page open in a browser that reaches the server can use
 it, so set `--api-key` too; the server warns at startup without one.
 
 Use `--port 8001` or set `SPLASH_PORT=8001` to select another port. The agent
-launchers take the same `--port`, as in `splash pi --port 8001`, or read the
-same `SPLASH_PORT`; `--port` overrides it. They pass every other argument,
-`--help` included, to the agent; to pass an agent's own `--port`, start its
-arguments with `--`, as in `splash opencode --port 8001 -- --port 4096`.
+launchers and [`splash generate --rewrite`](generate.md#a-fuller-prompt) take the
+same `--port`, as in `splash pi --port 8001`, or read the same `SPLASH_PORT`;
+`--port` overrides it. The launchers pass every other argument, `--help`
+included, to the agent; to pass an agent's own `--port`, start its arguments with
+`--`, as in `splash opencode --port 8001 -- --port 4096`.
 Separate ports allow separate servers. Each plans its memory from the whole Mac,
 as if it ran alone, so give each a `--max-memory` that leaves room for the
 others: when nearly all memory is held for the GPU, macOS can freeze and
@@ -1754,10 +1758,11 @@ also when a new draft has Splash assemble it again.
 
 | Path | Holds |
 | --- | --- |
-| `~/Library/Application Support/Splash` | The data directory of a packaged install: `models/`, the installed models' links into the Hugging Face cache and the metadata derived from GGUFs; `runtime/`, the locks and [serve records](#serve-record) of running servers; and `thinking.key`, which encrypts the Messages reasoning a response hides. A source checkout keeps the first two in `install/models` and `build/runtime`. `pin-owners/` records whose each of Splash's pins in the Hugging Face cache is, a checkout's and every data directory's too, so that deleting or updating a model frees the files only the pins of a checkout or data directory deleted since kept. Deleting or updating a model keeps the Hugging Face cache files that a model of another data directory or checkout of this account links, with or without a pin, or pinned from a disk that is not mounted, and frees none while one of those cannot be read, as in a folder macOS keeps the app out of: after a deletion the app then says that it freed no space ([installation](internals.md#installation)). `SPLASH_DATA_DIR` names another directory for `models/` and `thinking.key`, of a checkout too; `runtime/` and `pin-owners/` stay where they are. |
+| `~/Library/Application Support/Splash` | The data directory of a packaged install: `models/`, the installed models' links into the Hugging Face cache and the metadata derived from GGUFs; `runtime/`, the locks and [serve records](#serve-record) of running servers, and what ComfyUI reads of Splash's nodes and models; `comfyui.json`, which ComfyUI [`splash comfyui`](generate.md#comfyui) opened last; and `thinking.key`, which encrypts the Messages reasoning a response hides. A source checkout keeps the first two in `install/models` and `build/runtime`. `pin-owners/` records whose each of Splash's pins in the Hugging Face cache is, a checkout's and every data directory's too, so that deleting or updating a model frees the files only the pins of a checkout or data directory deleted since kept. Deleting or updating a model keeps the Hugging Face cache files that a model of another data directory or checkout of this account links, with or without a pin, and frees none while one of those cannot be read, as on a disk that is not mounted: after a deletion the app then says that its files stayed ([installation](internals.md#installation)). `SPLASH_DATA_DIR` names another directory for `models/`, `comfyui.json` and `thinking.key`, of a checkout too; `runtime/` and `pin-owners/` stay where they are. |
 | Hugging Face cache (`HF_HUB_CACHE`, by default `~/.cache/huggingface/hub`) | Model and draft downloads, with Splash's pins under `refs/splash` and the commit of a default branch as `refs/main` ([revisions](#revisions)). |
 | `~/Library/Caches/Splash/prefix-cache` (`--cache-dir`) | The [persistent cache](#persistent-cache), with `--persistent-cache` only, within the [SSD cache](#ssd-cache)'s limit. Every start removes the caches there that nobody used for 14 days. |
 | `$TMPDIR/splash-cache-*` | The [SSD cache](#ssd-cache)'s files, on by default, without `--persistent-cache`, or when another process holds the persistent cache's directory or it cannot be used: one of KV pages and one of states, together at most about the SSD cache's limit: under `auto` a quarter of the volume's free space beyond its floor, up to 32 GiB, or the size `--max-cache-disk` sets while the volume keeps its floor. Each is unlinked as it is created, so no directory lists it and macOS's storage settings count it as System Data, and its space returns when the engine exits, even after a crash. `--cache-dir` does not move them; they follow `TMPDIR`. |
+| `$TMPDIR/splash-generation-*` | With `--generation`, a folder for each [image or video](api.md#images-and-videos) that waits, is made or stays: the files its request sent, until it ends, and the last 32 videos. The server deletes it as it stops; one that a crash left goes when macOS clears `$TMPDIR`. |
 | `~/Library/Logs/Splash/crash` | [Crash traces](internals.md#failures-and-crash-traces), with `SPLASH_CRASH_TRACE=1` only. |
 | Pi's `models.json` (`~/.pi/agent`, or `PI_CODING_AGENT_DIR`) and the Hermes profile (`~/.hermes/profiles/splash`, or `splash-<port>`) | The settings `splash pi` and `splash hermes` write ([agent launchers](#agent-launchers)). Every agent keeps its sessions in its own home; `splash claude`, `codex` and `opencode` pass their settings at launch and write none. |
 

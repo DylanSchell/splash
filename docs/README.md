@@ -6,13 +6,20 @@ These documents run from using Splash to working on it:
   models are kept, API model aliases, reasoning and thinking settings, agent
   launchers, and upgrading.
 - [API](api.md): the endpoints, request fields and limits, sampling, streaming,
-  tool calls, structured output, images and PDFs, status and errors.
+  tool calls, structured output, images and PDFs, making images and videos,
+  status and errors.
 - [Models](models.md): the model formats Splash loads, drafts, vision, chat
   templates, local model files and Splash packages.
 - [Tour](tour.md): one request and one start through the code, step by step, and
   the words the code uses. Read it before the internals.
+- [Videos and images](generate.md): `splash generate`, its models and options.
+- [ComfyUI](comfyui.md): how Splash's nodes for ComfyUI work, and what of a
+  workflow Splash computes.
+- [Steps](steps.md): `splash steps`, by which another program, such as ComfyUI,
+  has Splash compute a model: its messages.
 - [Internals](internals.md): the code's boundaries, installation, weight
-  loading, kernels, sparse attention, Neural Engine prefill, host steps,
+  loading, kernels, sparse attention, Neural Engine prefill, image and video
+  generation, host steps,
   residency, admission and eviction, sliding windows, the disk tier, the native
   protocol, and failures.
 - [Validate](validate.md): the checks, the release check and local benchmarks.
