@@ -26,11 +26,14 @@ REPOSITORY = "incoai/splash"
 ENGINE_FILES = ("splash", "splash.metallib")
 # A Metal compiler that refuses the host-step kernel leaves none, and none is needed.
 OPTIONAL_ENGINE_FILES = ("host-step.metallib",)
-# Imports that exercise the staged runtime's native libraries and Splash's own
-# entry modules, run from the runtime's directory.
+# Imports that exercise the staged runtime's native libraries, among them what
+# Splash loads only once it is needed, and Splash's own entry modules, run from
+# the runtime's directory. Pillow says that its color library does not load only
+# as that is used.
 SMOKE_IMPORTS = (
     "import sys; sys.path.insert(0, '.'); "
-    "import tokenizers, llguidance, numpy, PIL, transformers, huggingface_hub, pypdfium2; "
+    "import tokenizers, llguidance, numpy, transformers, huggingface_hub, pypdfium2; "
+    "import safetensors, PIL.ImageCms; PIL.ImageCms.createProfile('sRGB'); "
     "import server.server, install.launcher"
 )
 

@@ -1,5 +1,22 @@
-"""Install, without the Hub, the models its cache holds whole that Splash serves, as the
-desktop app does when it launches."""
+"""Install, without the Hub, the models the Hugging Face cache holds whole
+that Splash serves: what other tools, or another Splash such as a source
+checkout, downloaded there. First it gives the installations an earlier
+release made the record the app offers their options by
+(upstream.bring_records_current). The desktop app runs it as it launches, so
+that it offers those models beside the ones it downloaded, each with the
+options it has:
+
+    python install/cached.py [--models DIR] [--records [--first MODEL]]
+
+A repository it cannot serve installs nothing: a model of no family Splash
+serves, one missing files, or no model at all, such as a draft. A model that
+generates images or videos is made of files of several repositories, and
+installs once the cache holds them all (generation_models.MODELS).
+
+Before it installs, it removes the partial files killed downloads left in
+the cache (hub.remove_abandoned_downloads), as the app's Cancel and Quit
+leave them.
+"""
 
 from __future__ import annotations
 
@@ -94,10 +111,22 @@ def installed(repository, selection):
 
 
 def install_cached(models_root):
-    """Install, without the Hub, each model the cache holds whole that is not
-    installed in models_root."""
-    from . import hub, upstream
+    """Install each model the Hub cache holds whole whose installation in
+    models_root is not on this Mac (present) by any of its IDs (spellings),
+    without the Hub: one whose files are gone installs again from the files
+    the cache holds now."""
+    from . import diffusion, generation_models, hub, upstream
 
+    for model in generation_models.MODELS:
+        selection = models.Selection.of(models_root, model.name)
+        if not present(selection.link):
+            with (
+                contextlib.suppress(models.ModelError, OSError),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                # First: prepare starts the engine to ask whether this Mac can run it.
+                if not diffusion.lacking(selection):
+                    diffusion.prepare(selection)
     suggested_models = suggested()
     for name in hub.cached_repositories():
         try:

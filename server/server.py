@@ -2,6 +2,7 @@
 
 import argparse
 import atexit
+import contextlib
 import errno
 import ipaddress
 import json
@@ -22,12 +23,20 @@ from dataclasses import asdict, dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
 from install import assembly, hub
 from install.models import ModelError
 
-from . import dialects, json_codec, serve_options, serve_record, unix_socket
+from . import (
+    dialects,
+    generation_jobs,
+    json_codec,
+    multipart,
+    serve_options,
+    serve_record,
+    unix_socket,
+)
 from . import runtime as engine_runtime
 from .backend import (
     NativeBackend,
@@ -160,10 +169,13 @@ class Route:
     errors: ErrorDialect = OPENAI_ERRORS
     # Answers without the API key.
     public: bool = False
-    # Runs the model: refused while the engine cannot serve, and counted against
-    # --queue-size. The other POST routes share the token counts' slots.
-    inference: bool = False
-    # The body must be absent or an empty JSON object.
+    # The gate of FrontendServer that a POST's requests hold slots of, and that
+    # may refuse them (FrontendServer.refusal): "token_counts" for those answered
+    # from the prompt alone, and "media" for pictures and videos, which may come as
+    # forms, as those hold files (multipart.py). Both need no engine.
+    gate: str = "requests"
+    # Whether it takes no fields: a request carries no body or an empty JSON
+    # object.
     fieldless: bool = False
     # A header that carries a fresh request id on every answer; TypeSafe's SDK reads it.
     request_id_header: str | None = None
@@ -263,7 +275,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self._allow_origin = validate_headers(
                 self.headers, allowed_hosts, self.server.allowed_origins
             )
-            route, _ = find_route(self.route, self.command)
+            route, _ = self._find_route(self.command)
             public = self.command == "OPTIONS" or (route is not None and route.public)
             if not public:
                 authenticate(self.headers, self.server.api_key)
@@ -292,6 +304,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
         """The normalized path; empty before a request line parses."""
         return _normalize_path(getattr(self, "path", ""))
 
+    def _find_route(self, method=None):
+        """What its server serves on the request's path (find_route)."""
+        return find_route(self.route, method, self.server.routes)
+
     @property
     def errors(self):
         return path_errors(self.route)
@@ -317,13 +333,23 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Connection", "close")
-        route, _ = find_route(self.route)
+        route, _ = self._find_route()
         if route is not None and route.request_id_header is not None:
             self.send_header(route.request_id_header, f"req_{secrets.token_hex(12)}")
         self.response_started = True
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(data)
+            self._write(data)
+
+    def _write(self, data):
+        """Write in pieces, as the timeout is for a write as a whole: a client may
+        take longer than that to read an image or a video, and has not stopped."""
+        view = memoryview(data)
+        for start in range(0, len(view), 65536):
+            self.wfile.write(view[start : start + 65536])
+
+    def send_file(self, data, content_type):
+        self._send(200, data, content_type)
 
     def send_json(self, status, payload, retry_after=1):
         try:
@@ -363,7 +389,9 @@ class FrontendHandler(BaseHTTPRequestHandler):
         # Inactivity allowed at any point, plus the body at the upload rate.
         return HTTP_IO_TIMEOUT + length / HTTP_UPLOAD_BYTES_PER_SECOND
 
-    def _read_json_body(self, deadline):
+    def _read_body(self, deadline, forms=False):
+        """The request's body, a JSON object, or a form where the route takes
+        `forms`, read by `deadline`."""
         if self.headers.get_all("Transfer-Encoding"):
             raise APIError(400, "transfer encoding is not supported")
         encodings = self.headers.get_all("Content-Encoding", [])
@@ -373,14 +401,19 @@ class FrontendHandler(BaseHTTPRequestHandler):
             raise APIError(415, "content encoding is not supported")
         content_types = self.headers.get_all("Content-Type", [])
         content_type = self.headers.get_content_type().lower()
+        boundary = None
+        if forms and content_type == multipart.CONTENT_TYPE:
+            boundary = self.headers.get_boundary()
         if len(content_types) != 1 or not (
-            content_type == "application/json"
+            boundary
+            or content_type == "application/json"
             or (
                 content_type.startswith("application/")
                 and content_type.endswith("+json")
             )
         ):
-            raise APIError(415, "Content-Type must be application/json")
+            form = f" or {multipart.CONTENT_TYPE} with a boundary" if forms else ""
+            raise APIError(415, f"Content-Type must be application/json{form}")
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1:
             raise APIError(400, "exactly one Content-Length header is required")
@@ -415,6 +448,13 @@ class FrontendHandler(BaseHTTPRequestHandler):
         finally:
             self._unread_body = length - len(payload)
             self.connection.settimeout(HTTP_IO_TIMEOUT)
+        if boundary:
+            form = multipart.fields(payload, boundary)
+            # A number, as request_deadline reads it.
+            with contextlib.suppress(KeyError, TypeError, ValueError):
+                [timeout] = form["timeout"]
+                form["timeout"] = float(timeout)
+            return form
         try:
             text = payload.decode(json.detect_encoding(payload), "surrogatepass")
             payload.clear()
@@ -459,20 +499,26 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
     def _dispatch(self, method):
-        route, captured = find_route(self.route, method)
+        """Serve a request of `method`, which carries no body, by its route."""
+        route, captured = self._find_route(method)
         if route is None:
-            # Clients probe for APIs that a server might speak; reading an unknown path
-            # is not worth a console line.
-            probe = method != "DELETE" and find_route(self.route)[0] is None
+            # A read of a path no route serves is a client probing for an API
+            # it might speak (Hermes tries five at each start): it is
+            # answered 404 without a console line. A DELETE, or a read of a
+            # path served under another method, is the client's mistake.
+            probe = method != "DELETE" and self._find_route()[0] is None
             self.safe_error(APIError(404, "not found", "not_found"), log=not probe)
-        else:
+            return
+        try:
             route.handler(self, *captured)
+        except APIError as error:
+            self.safe_error(error)
 
     def _get_page(self):
         path = self.route
         if not self.server.webui:
-            self.safe_error(APIError(404, "not found", "not_found"))
-        elif path == "/favicon.ico":
+            raise APIError(404, "not found", "not_found")
+        if path == "/favicon.ico":
             self._send(200, FAVICON_SVG, "image/svg+xml")
         elif path in CHAT_ASSETS:
             mime = "text/css" if path.endswith(".css") else "text/javascript"
@@ -524,6 +570,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
             for name in self.app.model_names
         ]
 
+    def _generation_models(self):
+        if self.server.generation_jobs is None:
+            return []
+        return dialects.generation.listed_models()
+
     def _limits(self):
         """What a client can check an attachment against before it sends. A PDF's pages
         count as images, and a request's PDFs share the PDF limits."""
@@ -544,33 +595,32 @@ class FrontendHandler(BaseHTTPRequestHandler):
             200,
             {
                 "object": "list",
-                "data": models,
+                "data": models + self._generation_models(),
                 "models": dialects.scoring.typed_models(models),
             },
         )
 
     def _get_model(self, name):
-        model = next((item for item in self._models() if item["id"] == name), None)
+        models = self._models() + self._generation_models()
+        model = next((item for item in models if item["id"] == name), None)
         if model is None:
-            self.safe_error(APIError(404, "model not found", "model_not_found"))
-        else:
-            self.send_json(200, model)
+            raise APIError(404, "model not found", "model_not_found")
+        self.send_json(200, model)
 
     def do_POST(self):
         started_at = time.monotonic()
-        route, _ = find_route(self.route, "POST")
+        route, _ = self._find_route("POST")
         if route is None:
             self.safe_error(APIError(404, "not found", "not_found"))
             return
-        refusal = self.app.backend.refusal() if route.inference else None
+        refusal = self.server.refusal(route.gate)
         if refusal is not None:
             self.safe_error(refusal, log=False)
             return
-        # Held from upload through the complete response, so that slow clients cannot
-        # pile up outside the native pending limit.
-        admission = (
-            self.server.requests if route.inference else self.server.token_counts
-        )
+        # Hold one ingress slot through body parsing, preparation, and the
+        # complete response. Slow uploads/readers cannot accumulate outside
+        # the native pending limit, and control endpoints need no such slot.
+        admission = getattr(self.server, route.gate)
         if not admission.acquire():
             self.safe_error(
                 APIError(
@@ -611,7 +661,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
             # lives on while finish() drains an upload.
             self._submitted = None
             admission.release()
-            self.app.latencies.observe("http_request", time.monotonic() - started_at)
+            if route.gate != "media":
+                # A picture takes from seconds to minutes, and waits for others.
+                seconds = time.monotonic() - started_at
+                self.app.latencies.observe("http_request", seconds)
 
     def _serve(self, route, started_at):
         """Answer, or return the prepared job and what answers with its output."""
@@ -619,8 +672,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
             body = {}
         else:
             with self.app.latencies.measure("upload"):
-                body = self._read_json_body(started_at + self.app.request_timeout)
-            # Some clients write null for every field that they do not set.
+                body = self._read_body(
+                    started_at + self.app.request_timeout, route.gate == "media"
+                )
+            # A field set to null is one left out, as clients that write every
+            # field they do not set as null mean it.
             body = {key: value for key, value in body.items() if value is not None}
             if route.fieldless and body:
                 raise APIError(400, "this endpoint takes no fields")
@@ -645,6 +701,35 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def reserve_input(self, size):
         """Reserve body budget for input that preparation adds, like stored history."""
         self._body_reservation.grow(size)
+
+    def release_body(self):
+        """Give back what the request's body took of the budget, once nothing
+        holds it any more."""
+        self._body_reservation.release()
+
+    @property
+    def generation_jobs(self):
+        """What makes the server's pictures and videos."""
+        if refusal := self.server.refusal("media"):
+            refusal.logged = True
+            raise refusal
+        return self.server.generation_jobs
+
+    @property
+    def query(self):
+        """The fields of the request's query string, the last of a name winning."""
+        return dict(parse_qsl(self.path.partition("?")[2], keep_blank_values=True))
+
+    def wait(self, ended, deadline, on_idle=None):
+        """Wait until the event `ended` is set, calling on_idle meanwhile: a 504
+        once the deadline has passed, and a ConnectionResetError once the client
+        has left."""
+        while not ended.wait(CLIENT_DISCONNECT_POLL):
+            remaining_request_time(deadline)
+            if self.client_disconnected():
+                raise ConnectionResetError
+            if on_idle is not None:
+                on_idle()
 
     def _cancel_submitted(self):
         if self._submitted is not None:
@@ -846,7 +931,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self.response_started = True
 
     def _write_sse(self, frame):
-        self.wfile.write(frame)
+        self._write(frame)
         self.wfile.flush()
         self._last_sse_write = time.monotonic()
 
@@ -861,6 +946,13 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def event_sse(self, event, payload):
         data = json_codec.encode(payload)
         self._write_sse(f"event: {event}\ndata: ".encode() + data + b"\n\n")
+
+    def sse_error(self, error):
+        """Write why a stream ends without what it was for, as its path's API has an
+        error. A server's own fault gets its console line, unless it has one."""
+        if error.status >= 500 and not error.logged:
+            self._log_api_error(error.code)
+        self.sse(self.errors.payload(error))
 
     def sse_keepalive(self):
         # A comment keeps read timeouts and proxies from closing the stream, but clients
@@ -921,27 +1013,39 @@ ROUTES = {
     ("GET", _MODEL_PATH): Route(
         FrontendHandler._get_model, request_id_header=dialects.scoring.REQUEST_ID_HEADER
     ),
-    ("POST", "/v1/chat/completions"): Route(dialects.openai.post_chat, inference=True),
+    ("POST", "/v1/chat/completions"): Route(dialects.openai.post_chat),
     ("POST", "/v1/chat/completions/count_tokens"): Route(
-        dialects.openai.post_chat_count_tokens
+        dialects.openai.post_chat_count_tokens, gate="token_counts"
     ),
-    ("POST", "/v1/completions"): Route(dialects.openai.post_completion, inference=True),
-    ("POST", "/v1/responses"): Route(dialects.responses.post, inference=True),
+    ("POST", "/v1/completions"): Route(dialects.openai.post_completion),
+    ("POST", "/v1/responses"): Route(dialects.responses.post),
     ("POST", "/v1/messages"): Route(
-        dialects.anthropic.post_messages, dialects.anthropic.ERRORS, inference=True
+        dialects.anthropic.post_messages, dialects.anthropic.ERRORS
     ),
     ("POST", "/v1/messages/count_tokens"): Route(
-        dialects.anthropic.post_count_tokens, dialects.anthropic.ERRORS
+        dialects.anthropic.post_count_tokens,
+        dialects.anthropic.ERRORS,
+        gate="token_counts",
     ),
-    ("POST", "/tokenize"): Route(FrontendHandler._post_tokenize),
-    ("POST", "/apply-template"): Route(FrontendHandler._post_apply_template),
-    ("POST", "/v1/judgments"): Route(dialects.scoring.post_judgments, inference=True),
+    ("POST", "/tokenize"): Route(FrontendHandler._post_tokenize, gate="token_counts"),
+    ("POST", "/apply-template"): Route(
+        FrontendHandler._post_apply_template, gate="token_counts"
+    ),
+    ("POST", "/v1/judgments"): Route(dialects.scoring.post_judgments),
     ("POST", "/v1/systemone"): Route(
         dialects.scoring.post_systemone,
         dialects.scoring.ERRORS,
-        inference=True,
         request_id_header=dialects.scoring.REQUEST_ID_HEADER,
     ),
+    ("POST", "/v1/images/generations"): Route(
+        dialects.generation.post_picture, gate="media"
+    ),
+    ("POST", "/v1/images/edits"): Route(dialects.generation.post_edit, gate="media"),
+    ("POST", "/v1/videos"): Route(dialects.generation.post_video, gate="media"),
+    ("GET", "/v1/videos"): Route(dialects.generation.get_videos),
+    ("GET", dialects.generation.VIDEO_PATH): Route(dialects.generation.get_video),
+    ("DELETE", dialects.generation.VIDEO_PATH): Route(dialects.generation.delete_video),
+    ("GET", dialects.generation.CONTENT_PATH): Route(dialects.generation.get_content),
     ("POST", "/v1/memory/release"): Route(
         FrontendHandler._post_memory_release, fieldless=True
     ),
@@ -949,11 +1053,13 @@ ROUTES = {
 }
 
 
-def find_route(path, method=None):
-    """The route and its pattern's captures, or (None, ()); method None matches any."""
+def find_route(path, method=None, routes=ROUTES):
+    """The one of `routes` serving `method` on `path`, a route of any method
+    when None, and what its path pattern captures; (None, ()) when no route
+    does. HEAD is served by GET's route."""
     if method == "HEAD":
         method = "GET"
-    for (route_method, key), route in ROUTES.items():
+    for (route_method, key), route in routes.items():
         if method not in (None, route_method):
             continue
         if isinstance(key, str):
@@ -996,6 +1102,7 @@ class FrontendServer(HTTPServer):
         webui=True,
         max_request_bytes=serve_options.DEFAULT_MAX_REQUEST_BYTES,
         allowed_origins=(),
+        routes=ROUTES,
     ):
         self.max_request_bytes = max_request_bytes
         self.request_bodies = HttpAdmission(
@@ -1003,6 +1110,7 @@ class FrontendServer(HTTPServer):
         )
         self.api_key = api_key
         self.webui = webui
+        self.routes = routes
         path = unix_socket.path(address[0])
         if path is not None:
             self.address_family = socket.AF_UNIX
@@ -1026,6 +1134,9 @@ class FrontendServer(HTTPServer):
         self.started_at = time.time()
         self.requests = HttpAdmission(request_capacity)
         self.token_counts = HttpAdmission(request_capacity)
+        # A request for a picture holds one until that is made, and as many are
+        # left for others to ask.
+        self.media = HttpAdmission(2 * generation_jobs.MAX_WAITING)
         self.connections = ConnectionSlots(
             request_capacity + self.control_connection_capacity,
             self._serve_connection,
@@ -1034,6 +1145,20 @@ class FrontendServer(HTTPServer):
         )
         super().__init__(address, FrontendHandler, bind_and_activate)
         self.app = app
+        # None on a server that makes no pictures or videos (--generation).
+        self.generation_jobs = None
+
+    def refusal(self, gate):
+        """The error that every request of a gate gets for now, if any."""
+        if gate == "requests":
+            return self.app.backend.refusal()
+        if gate == "media" and self.generation_jobs is None:
+            return APIError(
+                404,
+                "this server makes no images or videos: start it with --generation",
+                "not_found",
+            )
+        return None
 
     def status(self):
         status = self.app.status()
@@ -1053,8 +1178,11 @@ class FrontendServer(HTTPServer):
             "video_frame_bytes": None if videos is None else videos.frame_bytes.stats(),
             "max_request_bytes": self.max_request_bytes,
             "token_counts": self.token_counts.stats(),
+            "media": self.media.stats(),
             "connections": self.connections.stats(),
         }
+        jobs = self.generation_jobs
+        status["generation"] = None if jobs is None else jobs.stats()
         status["console"] = console_stats()
         return status
 
@@ -1258,6 +1386,9 @@ def _drain(server, backend, seconds):
         f"Stopping · running requests get up to {seconds:g} s to finish; "
         "a second stop signal ends them now"
     )
+    # At once: they can take minutes, and nobody would get what they make.
+    if server.generation_jobs is not None:
+        server.generation_jobs.stop()
 
     def finish():
         try:
@@ -1485,7 +1616,18 @@ def main():
         # server's hands, and then has no replies file.
         app.prompt_tokenizer.turns.persist(lambda: runtime.capabilities.replies_file)
         server.app = app
-        # The app takes the server as ready from this record alone.
+        if args.generation:
+            server.generation_jobs = generation_jobs.GenerationJobs(
+                backend.release_weights, args.generation_adapters
+            )
+            names = [model.name for model in dialects.generation.models()]
+            print_status(
+                "Generation · "
+                + (", ".join(names) or "no model: splash generate installs one")
+            )
+        server.server_activate()
+        # The app takes the server for ready from its record alone: one that
+        # cannot say so has not started (serve_record).
         serve_record.ready(args.serve_record)
         # Calls back at once if the engine has failed since it became ready.
         backend.follow(engine_recovering)
@@ -1550,6 +1692,8 @@ def main():
             # clients at once instead of leaving them in the backlog to be reset.
             if server is not None:
                 server.socket.close()
+                if server.generation_jobs is not None:
+                    server.generation_jobs.stop()
             if backend is not None:
                 print_status("Stopping · releasing engine resources")
                 backend.close()
@@ -1559,6 +1703,8 @@ def main():
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             if server is not None:
                 server.server_close()
+                if server.generation_jobs is not None:
+                    server.generation_jobs.close()
             if failure is not None:
                 serve_record.failed(args.serve_record, failure)
     if stopped is not None:

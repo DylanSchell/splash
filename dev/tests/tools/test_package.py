@@ -77,6 +77,11 @@ def git_alone(command, run=subprocess.run, **options):
 
 
 class PackageTests(unittest.TestCase):
+    def test_no_file_is_listed_twice(self):
+        for folder, names in package.SOURCE_FOLDERS:
+            with self.subTest(folder=folder):
+                self.assertCountEqual(names, set(names))
+
     def test_build_needs_no_hub_access_and_never_ships_credentials(self):
         self.addCleanup(os.umask, os.umask(0o077))
         with tempfile.TemporaryDirectory() as temporary:

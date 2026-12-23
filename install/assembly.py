@@ -1,13 +1,14 @@
-"""Assemblies: the directories upstream models are served from.
+"""Assemblies: the directories upstream models are run from.
 
 An assembly is models/.resolved/<SHA-256 of its record>: links to its source
 snapshots' files (hub.py) and to metadata derived from a GGUF
 (models/.metadata/<key>), and model.json, the record naming its sources and
 the identity of every linked file. It never changes once published.
-Selection links name assemblies, each by a path from its own folder; one that
-no selection links and no server holds is collected.
+Selection links point to assemblies; one that no selection links and nothing
+holds is collected.
 
-The paths an assembly links, and what reads each:
+The paths a language model's assembly links, and what reads each (those of a
+model `splash generate` runs are named in generation_models.py):
   config.json            the target configuration: the MLX config.json, or
                          the one derived from the GGUF (ModelDescriptor.mm
                          inspectSourceModel)
@@ -46,7 +47,7 @@ import hashlib
 import os
 import shutil
 import tempfile
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from . import families, gguf, hub, models
@@ -57,23 +58,19 @@ GGUF_VISION = "vision/mmproj.gguf"
 LORA_FILES = ("adapter_config.json", "adapter_model.safetensors")
 TARGET_FORMATS = ("mlx-affine", "gguf")
 VISION_FORMATS = ("none", "safetensors", "gguf")
-RECORD_KEYS = {
-    "version",
-    "model",
-    "family",
-    "target_format",
-    "vision_format",
-    "sources",
-    "files",
-}
-# A record may also hold why it has no tower, families.TOWER_SOURCES as it was looked for,
-# whether --weights auto loads any weight otherwise and its template's efforts.
-OPTIONAL_RECORD_KEYS = {
-    "vision_unavailable",
-    "tower_sources",
-    "quantizable_weights",
-    "reasoning",
-}
+# What every record holds, and what a language model's adds (language_model).
+RECORD_KEYS = {"version", "model", "family", "sources", "files"}
+LANGUAGE_KEYS = {"target_format", "vision_format"}
+# A text-only assembly of a family that serves images may record why the
+# Hub's listing of its commit gave no tower Splash serves (vision_unavailable),
+# so that later starts do not ask again until the commit moves
+# (upstream._lacks_tower). One also records whether --weights auto loads any
+# of its weights in another format than the default (quantizable_weights; null
+# where the engine could not say), by which the app offers that option, and
+# what its chat template makes of the reasoning efforts (reasoning, as
+# /v1/models reports it; null where its tokenizer does not load), by which
+# the app offers Thinking's choices; an assembly made before 1.7.4 does not.
+OPTIONAL_RECORD_KEYS = {"vision_unavailable", "quantizable_weights", "reasoning"}
 FILE_RECORD_KEYS = {"path", "bytes", "mtime_ns", "digest"}
 # An earlier release also recorded each file's change time, which its
 # records are read without (current_file_record).
@@ -178,6 +175,33 @@ def verify(assembly: Path, *, full=False):
     return record
 
 
+def remove_damaged(link: Path):
+    """Remove from the Hub cache each file the assembly at link links there
+    that is no longer the one recorded, so that the installation made again
+    of one that does not verify downloads it, or without the Hub is refused:
+    a blob keeps its name whatever becomes of its content, and would be
+    recorded as whole by it (_digest). A file is read only where its
+    modification time alone changed."""
+    record = recorded(link)
+    if record is None:
+        return
+    linked = _hub_entries(record)
+    for entry in record["files"].values():
+        path = Path(entry["path"])
+        if path not in linked:
+            continue
+        with suppress(FileNotFoundError):
+            stat = path.stat()
+            if stat.st_size == entry["bytes"] and (
+                stat.st_mtime_ns == entry["mtime_ns"]
+                or _digest_of(path, entry["digest"]) == entry["digest"]
+            ):
+                continue
+            print(f"Removing the damaged {path}", flush=True)
+            blob = path.resolve()
+            (blob if blob.name == entry["digest"] else path).unlink()
+
+
 def verify_files(assembly, files, *, full=False, previous=None):
     """Check the links a start uses, hashing a retimed source once, and return the
     records checked for publication."""
@@ -220,34 +244,28 @@ def current_file_record(entry):
     return {key: value for key, value in entry.items() if key not in FORMER_FILE_KEYS}
 
 
+def language_model(record):
+    """Whether record is a language model's, which `splash serve` serves,
+    rather than one's that `splash generate` runs (generation_models.py)."""
+    return "target_format" in record
+
+
 def _well_formed(record):
-    gguf_target = record.get("target_format") == "gguf"
     sources = record.get("sources")
     files = record.get("files")
+    whole = (
+        _well_formed_language(record)
+        if language_model(record)
+        else set(record) == RECORD_KEYS
+    )
     return (
-        set(record) - OPTIONAL_RECORD_KEYS
-        == RECORD_KEYS | ({"metadata"} if gguf_target else set())
-        and isinstance(record.get("vision_unavailable", ""), str)
-        and type(record.get("tower_sources", 1)) is int
-        and (
-            "tower_sources" not in record
-            or "vision_unavailable" in record
-            or record.get("vision_format") != "none"
-        )
-        and isinstance(record.get("quantizable_weights"), bool | None)
-        and isinstance(record.get("reasoning"), dict | None)
-        and (
-            "vision_unavailable" not in record or record.get("vision_format") == "none"
-        )
+        whole
         and type(record["version"]) is int
         and record["version"] == 1
         and isinstance(record["model"], str)
         and isinstance(record["family"], str)
-        and record["target_format"] in TARGET_FORMATS
-        and record["vision_format"] in VISION_FORMATS
-        and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
         and isinstance(sources, dict)
-        and set(sources) - {"tokenizer"} == {"target", "draft"}
+        and "target" in sources
         and all(
             isinstance(source, dict)
             and set(source) == {"repo", "revision"}
@@ -271,10 +289,31 @@ def _well_formed(record):
     )
 
 
+def _well_formed_language(record):
+    """Whether record has a language model's keys, and its own of them are
+    of the shape build writes."""
+    gguf_target = record["target_format"] == "gguf"
+    sources = record.get("sources")
+    return (
+        set(record) - OPTIONAL_RECORD_KEYS
+        == RECORD_KEYS | LANGUAGE_KEYS | ({"metadata"} if gguf_target else set())
+        and isinstance(record.get("vision_unavailable", ""), str)
+        and isinstance(record.get("quantizable_weights"), bool | None)
+        and isinstance(record.get("reasoning"), dict | None)
+        and ("vision_unavailable" not in record or record["vision_format"] == "none")
+        and record["target_format"] in TARGET_FORMATS
+        and record["vision_format"] in VISION_FORMATS
+        and (not gguf_target or models.is_hex_digest(record["metadata"], 64))
+        and isinstance(sources, dict)
+        and set(sources) - {"tokenizer"} == {"target", "draft"}
+    )
+
+
 def _source_files(record):
     """Local components never become Hub-owned just because they are in
     a subdirectory of a source's snapshot."""
-    local_draft = record["sources"]["draft"]["revision"] is None
+    draft = record["sources"].get("draft")
+    local_draft = draft is not None and draft["revision"] is None
     for name, entry in record["files"].items():
         if name.startswith("lora/") or (local_draft and name.startswith("draft/")):
             continue
@@ -476,6 +515,29 @@ def _check_metadata(entry):
             raise models.ModelError("prepared GGUF metadata changed: " + name)
 
 
+@contextmanager
+def claim(models_root: Path, paths):
+    """Keep the Hub cache files at paths, there yet or not, from a removal or
+    an update of another model while the block installs one that links them
+    (Repository.cached_paths). They are the files of the record of a staging
+    entry this holds (hold_locked), which collect_garbage keeps as it does an
+    assembly's a server holds, and removes once nothing does, as when the
+    installation was killed. Enter it before looking at which files are there."""
+    entries = models_root / ".resolved"
+    entries.mkdir(parents=True, exist_ok=True)
+    with models.installation_lock(models_root):
+        stage = Path(tempfile.mkdtemp(prefix=models.ENTRY_STAGING, dir=entries))
+        files = {str(path): {"path": str(path)} for path in paths}
+        (stage / "model.json").write_bytes(models.json_bytes({"files": files}))
+        held = hold_locked(stage)
+    with held:
+        try:
+            yield
+        finally:
+            with models.installation_lock(models_root):
+                shutil.rmtree(stage)
+
+
 def hold_locked(assembly: Path):
     """Hold an assembly under its models root's installation lock."""
     record = (assembly / "model.json").open("rb")
@@ -510,7 +572,8 @@ def hold(path: Path):
 
 
 def is_held(assembly: Path) -> bool:
-    """Whether a server holds the assembly (hold)."""
+    """Whether a server or a generation holds the assembly (hold), or an
+    installation under way its claim."""
     try:
         with (assembly / "model.json").open("rb") as record:
             fcntl.flock(record, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -522,8 +585,24 @@ def is_held(assembly: Path) -> bool:
 
 
 def collect_garbage(models_root: Path, *, removed=()) -> int:
-    """Remove what no installation uses or server holds, under the installation lock, and
-    return the bytes freed in the Hub cache; removed: assemblies whose files go outright."""
+    """Remove what no installation uses, and return the bytes this frees in
+    the Hub cache: assemblies that no selection links and nothing holds,
+    with the pins in their own name (upstream.publish) and the files of
+    their Hub snapshots no remaining assembly links (hub.release); metadata
+    entries the remaining assemblies do not link; and staging an
+    interrupted installation left, but not the claim of one under way, whose
+    files stay as an assembly's do (claim). Each is a directory
+    (_directories): anything else there, such as the .DS_Store Finder leaves,
+    is not an installation's. A remaining assembly whose record cannot be
+    read links files no one can tell, so then no Hub cache file goes; nor does
+    one an installation of another models root links, pinned or not, nor any
+    while one of those cannot be read (_linked_elsewhere). Call it under the
+    installation lock, where all of these are written. The assemblies in
+    removed, which a removal unlinked, go as a deletion asks; any other
+    goes as the update that replaced it leaves it, whichever collection
+    finds it: a snapshot another tool may share stays whole (hub.release).
+    It only frees space: a failure is a warning (models.freeing), and the
+    rest goes on."""
     resolved, derived = models_root / ".resolved", models_root / ".metadata"
     links = models.selection_links(models_root)
     # By their whole path: the name alone may be a repository's.
@@ -582,8 +661,13 @@ def collect_garbage(models_root: Path, *, removed=()) -> int:
 
 
 def _linked_elsewhere(models_root: Path):
-    """The files that assemblies of this account's other models roots link; None where a
-    root or a record cannot be read, as it may link any file."""
+    """The files the installations of the other models roots this account
+    knows link (hub.known_models_roots), by their records' paths: every
+    assembly's, whether a selection links it, something holds it or its
+    root's next collection removes it, and those an installation under way
+    there claims (claim); None where a root or a record of one cannot be
+    read, or the roots cannot be told, as they may link any file. An assembly
+    that goes while it is read links nothing."""
     roots = hub.known_models_roots()
     if roots is None:
         return None
@@ -596,7 +680,7 @@ def _linked_elsewhere(models_root: Path):
             entries = _directories(
                 path
                 for path in (root / ".resolved").iterdir()
-                if not path.name.startswith(models.ENTRY_STAGING)
+                if not path.name.startswith(models.ENTRY_STAGING) or is_held(path)
             )
         except (FileNotFoundError, NotADirectoryError):
             continue  # nothing installed there
