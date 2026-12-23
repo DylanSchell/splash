@@ -27,6 +27,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <variant>
 
@@ -95,6 +96,9 @@ constexpr Signature kSignatures[] = {
 constexpr unsigned kQos = QOS_CLASS_USER_INITIATED;
 // How often a caller waiting for the service asks whether to stop.
 constexpr auto kWaitSlice = std::chrono::milliseconds(50);
+// How long a process leaves a program to the compilation that another asked for,
+// before it takes that for ended and asks itself: a busy Mac takes longer.
+constexpr auto kOthersCompilation = 2 * Program::kLongestCompile;
 
 [[noreturn]] void fail(const char *what, NSError *error) {
   throw Refused(std::string("ANE ") + what + " failed" +
@@ -217,6 +221,26 @@ void runOnQueue(const Api &api, const Program::Limits &limits, std::function<voi
   if (outcome->failure) std::rethrow_exception(outcome->failure);
 }
 
+// Hands an evaluation's report to its `done` once enqueue() has queued it:
+// the service may report on its thread before evaluateWithModel returns, or
+// report an evaluation enqueue() then throws for, which `done` must not see.
+struct Completion final {
+  std::mutex mutex;
+  std::function<void(bool)> done;
+  std::optional<bool> result;
+  bool queued = false;
+
+  // Calls `done` once the evaluation is queued and reported, with the first
+  // report, and never again.
+  void settle(std::unique_lock<std::mutex> lock) {
+    if (!queued || !result) return;
+    const std::function<void(bool)> call = std::exchange(done, nullptr);
+    const bool success = *result;
+    lock.unlock();
+    if (call) call(success);
+  }
+};
+
 uint32_t elementBytes(Surface::Element element) noexcept { return element == Surface::Element::Int8 ? 1 : 2; }
 
 // FNV-1a, which names the cache's files.
@@ -243,16 +267,21 @@ bool holds(const std::filesystem::path &file, std::span<const uint8_t> bytes) {
          std::ranges::equal(contents, bytes);
 }
 
-// Atomic for other processes; a write that fails leaves no partial file.
+// Removes a file on the way out.
+struct Removal final {
+  const std::filesystem::path &path;
+  ~Removal() {
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+  }
+};
+
+// Writes `file` whole: another process may read it at the same time. A write
+// that fails leaves no partial file.
 void writeWhole(const std::filesystem::path &file, std::span<const uint8_t> bytes) {
   const std::filesystem::path partial = file.string() + "." + std::to_string(getpid()) + ".partial";
-  struct Removal final {
-    const std::filesystem::path &path;
-    ~Removal() {
-      std::error_code ignored;
-      std::filesystem::remove(path, ignored);
-    }
-  } removal{partial};
+  // Once renamed into place, there is none.
+  const Removal removal{partial};
   std::ofstream out(partial, std::ios::binary);
   out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
   out.close();
@@ -261,9 +290,13 @@ void writeWhole(const std::filesystem::path &file, std::span<const uint8_t> byte
 }
 
 #ifdef SPLASH_ANE_INSTRUMENTATION
+// What ProgramInstrumentation has set, the faults of the next Program and the
+// cache directory, and what it counts.
 struct Armed final {
   std::mutex mutex;
   std::optional<ProgramInstrumentation::Faults> faults;
+  std::filesystem::path cache;
+  std::atomic<uint64_t> programs = 0, evaluations = 0;
 };
 Armed &armed() {
   static Armed value;
@@ -309,6 +342,16 @@ void evaluateWithFaults(const ProgramInstrumentation::Faults &faults, uint64_t s
 }
 #endif
 
+// Whether another process asked for a compilation that may still run: `asked`,
+// the file each writes before its own, is there and new.
+bool compilingElsewhere(const std::filesystem::path &asked) {
+  std::error_code none;
+  const auto at = std::filesystem::last_write_time(asked, none);
+  const auto age = std::filesystem::file_time_type::clock::now() - at;
+  return !none && age >= age.zero() && age < kOthersCompilation;
+}
+
+// The file recall() reads under `key`, which remember() writes.
 std::filesystem::path rememberedFile(std::string_view key) {
   return cacheDirectory() / ("remembered-" + hex(fnv1a(bytesOf(key))));
 }
@@ -316,6 +359,12 @@ std::filesystem::path rememberedFile(std::string_view key) {
 } // namespace
 
 std::filesystem::path cacheDirectory() {
+#ifdef SPLASH_ANE_INSTRUMENTATION
+  {
+    std::lock_guard lock(armed().mutex);
+    if (!armed().cache.empty()) return armed().cache;
+  }
+#endif
   char path[PATH_MAX];
   const size_t size = confstr(_CS_DARWIN_USER_CACHE_DIR, path, sizeof path);
   if (!size || size > sizeof path) throw std::runtime_error("macOS names no per-user cache directory");
@@ -351,28 +400,56 @@ std::string Surface::bufferType(uint32_t rows, uint32_t width) const {
          std::to_string(width) + "], strides=" + strides(rows) + ", interleave_factors=[1, 1, 1, 1]>";
 }
 
-Surface Surface::create(metal::MetalBackend &backend, uint32_t rows, uint32_t width, Element element) {
-  const uint32_t stride = rowBytes(width, element);
-  const uint64_t size = bytes(rows, width, element);
-  NSDictionary *properties = @{
+namespace {
+
+// An IOSurface of `size` bytes in rows of `stride`: of its own memory, or over
+// what `address` points at.
+std::shared_ptr<void> createSurface(uint32_t rows, uint32_t width, Surface::Element element, uint32_t stride,
+                                    uint64_t size, void *address = nullptr) {
+  NSMutableDictionary *properties = [@{
     (id)kIOSurfaceWidth : @(width),
     (id)kIOSurfaceHeight : @(rows),
     (id)kIOSurfaceBytesPerElement : @(elementBytes(element)),
     (id)kIOSurfaceBytesPerRow : @(stride),
     (id)kIOSurfaceAllocSize : @(size),
-    (id)kIOSurfacePixelFormat : @(element == Element::Int8 ? 0x4c303038 : 0x4c303068), // 'L008', 'L00h'
-  };
+    (id)kIOSurfacePixelFormat : @(element == Surface::Element::Int8 ? 0x4c303038 : 0x4c303068), // 'L008', 'L00h'
+  } mutableCopy];
+  // A key that the framework's headers do not name.
+  if (address) properties[@"IOSurfaceAddress"] = @(reinterpret_cast<uintptr_t>(address));
   IOSurfaceRef created = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
   if (!created) throw std::runtime_error("IOSurface creation failed");
   std::shared_ptr<void> owner(created, [](void *surface) { CFRelease(surface); });
   if (IOSurfaceGetBytesPerRow(created) != stride || IOSurfaceGetAllocSize(created) != size)
     throw std::runtime_error("IOSurface took another row stride or size");
+  if (address && IOSurfaceGetBaseAddress(created) != address)
+    throw std::runtime_error("IOSurface did not take the memory it was given");
+  return owner;
+}
+
+} // namespace
+
+Surface Surface::create(metal::MetalBackend &backend, uint32_t rows, uint32_t width, Element element) {
+  const uint32_t stride = rowBytes(width, element);
+  const uint64_t size = bytes(rows, width, element);
+  std::shared_ptr<void> owner = createSurface(rows, width, element, stride, size);
   Surface result;
-  result.buffer = backend.wrapSharedMemory(IOSurfaceGetBaseAddress(created), size, owner, "ane surface");
+  result.buffer =
+      backend.wrapSharedMemory(IOSurfaceGetBaseAddress(static_cast<IOSurfaceRef>(owner.get())), size, owner, "ane surface");
   result.surface = std::move(owner);
   result.element = element;
   result.strideBytes = stride;
   return result;
+}
+
+Surface Surface::over(const metal::MetalBuffer &memory, uint32_t rows, uint32_t width, Element element) {
+  const uint32_t stride = rowBytes(width, element);
+  const uint64_t size = uint64_t{rows} * stride;
+  if (!memory.contents() || memory.sizeBytes() < size) throw std::invalid_argument("a surface over too little memory");
+  std::shared_ptr<void> created = createSurface(rows, width, element, stride, size, memory.contents());
+  void *const surface = created.get();
+  // The buffer goes after the surface over it.
+  return {std::shared_ptr<void>(surface, [memory, created = std::move(created)](void *) mutable { created.reset(); }),
+          memory, element, stride};
 }
 
 std::vector<uint8_t> constantBlob(std::span<const _Float16> values) {
@@ -389,12 +466,40 @@ std::vector<uint8_t> constantBlob(std::span<const _Float16> values) {
   return blob;
 }
 
-// `inputs` and `output` are symbol indices among all procedures', which a request takes.
+std::string fp16(double value) {
+  char text[32];
+  std::snprintf(text, sizeof text, "fp16(%a)", value);
+  return text;
+}
+std::string dimensions(uint64_t rows, uint64_t width) {
+  return "[1, 1, " + std::to_string(rows) + ", " + std::to_string(width) + "]";
+}
+std::string rotationConstant(uint32_t channels, uint32_t block) {
+  const std::string matrix =
+      "tensor<fp16, [" + std::to_string(channels) + ", " + std::to_string(block) + ", 1, 1]>";
+  return matrix + " rotation = const()[name = string(\"rotation\"), val = " + matrix +
+         "(BLOBFILE(path = string(\"@model_path/weights.bin\"), offset = uint64(" + std::to_string(kConstantOffset) +
+         ")))]";
+}
+std::string rotationProduct(const std::string &to, const std::string &from, uint32_t channels, uint32_t block,
+                            uint32_t width) {
+  return "tensor<fp16, [1, " + std::to_string(channels) + ", 1, " + std::to_string(width) + "]> " + to +
+         " = conv(dilations = tensor<int32, [2]>([1, 1]), groups = int32(" + std::to_string(channels / block) +
+         "), pad = tensor<int32, [4]>([0, 0, 0, 0]), pad_type = string(\"valid\"), strides = tensor<int32, [2]>([1, "
+         "1]), weight = rotation, x = " + from + ")";
+}
+
+// A procedure's function, and its inputs and outputs as the model's symbols:
+// their names, and their indices among all procedures', which a request
+// takes.
 struct Procedure final {
+  struct Symbols final {
+    std::vector<std::string> names;
+    std::vector<uint32_t> indices;
+    bool operator==(const Symbols &) const = default;
+  };
   std::string function;
-  std::vector<std::string> inputs;
-  std::vector<uint32_t> inputSymbols;
-  uint32_t outputSymbol = 0;
+  Symbols inputs, outputs;
 
   bool operator==(const Procedure &) const = default;
 };
@@ -476,12 +581,30 @@ std::vector<Procedure> Program::Impl::describe() {
     if (![attributes isKindOfClass:NSDictionary.class]) throw undescribed();
     NSDictionary *description = attributes[@"ANEFModelDescription"];
     if (![description isKindOfClass:NSDictionary.class]) throw undescribed();
-    NSArray *symbols = description[@"kANEFModelInputSymbolsArrayKey"];
+    NSArray *inputs = description[@"kANEFModelInputSymbolsArrayKey"];
+    NSArray *outputs = description[@"kANEFModelOutputSymbolsArrayKey"];
     NSDictionary *functions = description[@"kANEFModelProcedureNameToIDMapKey"];
     NSArray *entries = description[@"ANEFModelProcedures"];
-    if (![symbols isKindOfClass:NSArray.class] || ![functions isKindOfClass:NSDictionary.class] ||
-        ![entries isKindOfClass:NSArray.class] || entries.count != functions.count)
+    if (![inputs isKindOfClass:NSArray.class] || ![outputs isKindOfClass:NSArray.class] ||
+        ![functions isKindOfClass:NSDictionary.class] || ![entries isKindOfClass:NSArray.class] ||
+        entries.count != functions.count)
       throw undescribed();
+    // The symbols among `all` that `indices` name; an output's name goes on
+    // with "@output".
+    const auto symbolsOf = [&](NSArray *all, NSArray *indices) {
+      if (![indices isKindOfClass:NSArray.class]) throw undescribed();
+      Procedure::Symbols symbols;
+      for (NSNumber *index in indices) {
+        if (![index isKindOfClass:NSNumber.class]) throw undescribed();
+        if (index.unsignedIntegerValue >= all.count) throw std::runtime_error("ANE program names an unknown symbol");
+        NSString *symbol = all[index.unsignedIntegerValue];
+        if (![symbol isKindOfClass:NSString.class]) throw undescribed();
+        const std::string name = symbol.UTF8String;
+        symbols.names.push_back(name.substr(0, name.find('@')));
+        symbols.indices.push_back(index.unsignedIntValue);
+      }
+      return symbols;
+    };
     std::vector<Procedure> result(entries.count);
     for (NSString *function in functions) {
       NSNumber *index = functions[function];
@@ -493,26 +616,12 @@ std::vector<Procedure> Program::Impl::describe() {
     for (NSDictionary *entry in entries) {
       if (![entry isKindOfClass:NSDictionary.class]) throw undescribed();
       NSNumber *index = entry[@"ANEFModelProcedureID"];
-      NSArray *outputs = entry[@"ANEFModelOutputSymbolIndexArray"];
-      NSArray *inputs = entry[@"ANEFModelInputSymbolIndexArray"];
-      if (![index isKindOfClass:NSNumber.class] || ![outputs isKindOfClass:NSArray.class] ||
-          ![inputs isKindOfClass:NSArray.class])
-        throw undescribed();
-      if (index.unsignedIntegerValue >= entries.count || outputs.count != 1)
-        throw std::runtime_error("ANE program has a procedure of other than one output");
-      NSNumber *output = outputs[0];
-      if (![output isKindOfClass:NSNumber.class]) throw undescribed();
+      if (![index isKindOfClass:NSNumber.class]) throw undescribed();
+      if (index.unsignedIntegerValue >= entries.count)
+        throw std::runtime_error("ANE program describes an unknown procedure");
       Procedure &procedure = result[index.unsignedIntegerValue];
-      procedure.outputSymbol = output.unsignedIntValue;
-      for (NSNumber *symbol in inputs) {
-        if (![symbol isKindOfClass:NSNumber.class]) throw undescribed();
-        if (symbol.unsignedIntegerValue >= symbols.count)
-          throw std::runtime_error("ANE program names an unknown input");
-        NSString *input = symbols[symbol.unsignedIntegerValue];
-        if (![input isKindOfClass:NSString.class]) throw undescribed();
-        procedure.inputSymbols.push_back(symbol.unsignedIntValue);
-        procedure.inputs.emplace_back(input.UTF8String);
-      }
+      procedure.inputs = symbolsOf(inputs, entry[@"ANEFModelInputSymbolIndexArray"]);
+      procedure.outputs = symbolsOf(outputs, entry[@"ANEFModelOutputSymbolIndexArray"]);
     }
     return result;
   });
@@ -547,6 +656,7 @@ Program::Program(std::string_view mil, std::span<const uint8_t> weights, Limits 
             }),
       limits_(std::move(limits)) {
 #ifdef SPLASH_ANE_INSTRUMENTATION
+  ++armed().programs;
   impl_->faults = takeArmed();
   if (!impl_->faults.changedMethod.empty()) check(changed(impl_->faults.changedMethod));
 #endif
@@ -557,17 +667,39 @@ Program::Program(std::string_view mil, std::span<const uint8_t> weights, Limits 
   for (const auto &[name, bytes] : {std::pair{"model.mil", bytesOf(mil)}, std::pair{"weights.bin", weights}})
     if (!holds(directory / name, bytes)) writeWhole(directory / name, bytes);
 
-  runOnQueue(impl_->api, limits_, [impl = impl_, directory, key] {
+  // Compiling, loading and reading the model's description are one piece of
+  // the service's work. The service compiles on where the process that asked has
+  // ended, and would compile the same once more for this one. It takes the directory
+  // as it is, so what tells of a compilation lies beside it.
+  const std::filesystem::path asked = directory.string() + ".compiling";
+  const auto build = [impl = impl_, directory, key, asked] {
+#ifdef SPLASH_ANE_INSTRUMENTATION
+    if (impl->faults.construction) throw Refused("ANE construction failed: an injected fault");
+#endif
     impl->model = impl->guarded("model creation", [&] {
       return [impl->api.model modelAtURL:[NSURL fileURLWithPath:@(directory.c_str()) isDirectory:YES]
                                      key:@(key.c_str())];
     });
     if (!impl->model) fail("model creation", nil);
     const bool compiled = impl->compiled();
+    if (!compiled) {
+      if (compilingElsewhere(asked)) return;
+      writeWhole(asked, {});
+    }
+    const Removal removal{asked};
     if (!compiled) impl->compile();
     impl->load(compiled);
     impl->procedures = impl->describe();
-  });
+  };
+  const AwakeClock::time_point deadline = AwakeClock::now() + limits_.limit;
+  for (Limits left = limits_;; left.limit = deadline - AwakeClock::now()) {
+    if (left.limit <= left.limit.zero())
+      throw std::runtime_error("the Neural Engine's program was not compiled within " + secondsText(limits_.limit) + " s");
+    runOnQueue(impl_->api, left, build);
+    if (impl_->loaded) break;
+    if (limits_.interrupted && limits_.interrupted()) throw Interrupted("interrupted while the program is compiled");
+    std::this_thread::sleep_for(kWaitSlice);
+  }
 }
 
 Program::~Program() {
@@ -585,38 +717,47 @@ uint32_t Program::procedure(std::string_view function) const {
 }
 
 const std::vector<std::string> &Program::inputs(uint32_t procedure) const {
-  return impl_->procedures.at(procedure).inputs;
+  return impl_->procedures.at(procedure).inputs.names;
 }
 
-Program::Binding Program::bind(uint32_t procedure, std::span<const Surface> inputs, const Surface &output) const {
+const std::vector<std::string> &Program::outputs(uint32_t procedure) const {
+  return impl_->procedures.at(procedure).outputs.names;
+}
+
+Program::Binding Program::bind(uint32_t procedure, std::span<const Surface> inputs,
+                               std::span<const Surface> outputs) const {
 #ifdef SPLASH_ANE_INSTRUMENTATION
   const auto &[bound, instead] = impl_->faults.swappedBinding;
   if (!bound.empty() && impl_->procedures.at(procedure).function == bound) procedure = Program::procedure(instead);
 #endif
   const Procedure &called = impl_->procedures.at(procedure);
-  if (inputs.size() != called.inputs.size()) throw std::invalid_argument("ANE program input count mismatch");
+  if (inputs.size() != called.inputs.names.size()) throw std::invalid_argument("ANE program input count mismatch");
+  if (outputs.size() != called.outputs.names.size()) throw std::invalid_argument("ANE program output count mismatch");
   auto state = std::make_shared<Binding::State>();
   state->program = impl_;
   @autoreleasepool {
-    const auto object = [&](const Surface &surface) {
-      if (!surface.surface) throw std::invalid_argument("ANE program bound to a surface of no IOSurface");
-      state->surfaces.push_back(surface.surface);
-      return impl_->guarded("surface object creation", [&] {
-        id result = [impl_->api.surface objectWithIOSurface:(IOSurfaceRef)surface.surface.get()];
-        if (!result) fail("surface object creation", nil);
-        return result;
-      });
+    const auto objects = [&](std::span<const Surface> surfaces) {
+      NSMutableArray *result = [NSMutableArray arrayWithCapacity:surfaces.size()];
+      for (const Surface &surface : surfaces) {
+        if (!surface.surface) throw std::invalid_argument("ANE program bound to a surface of no IOSurface");
+        state->surfaces.push_back(surface.surface);
+        [result addObject:impl_->guarded("surface object creation", [&] {
+          id object = [impl_->api.surface objectWithIOSurface:(IOSurfaceRef)surface.surface.get()];
+          if (!object) fail("surface object creation", nil);
+          return object;
+        })];
+      }
+      return result;
     };
-    NSMutableArray *objects = [NSMutableArray arrayWithCapacity:inputs.size()];
-    NSMutableArray *indices = [NSMutableArray arrayWithCapacity:inputs.size()];
-    for (size_t index = 0; index < inputs.size(); ++index) {
-      [objects addObject:object(inputs[index])];
-      [indices addObject:@(called.inputSymbols[index])];
-    }
-    state->inputs = [objects copy];
-    state->inputIndices = [indices copy];
-    state->outputs = @[ object(output) ];
-    state->outputIndices = @[ @(called.outputSymbol) ];
+    const auto numbers = [](const std::vector<uint32_t> &indices) {
+      NSMutableArray *result = [NSMutableArray arrayWithCapacity:indices.size()];
+      for (const uint32_t index : indices) [result addObject:@(index)];
+      return result;
+    };
+    state->inputs = objects(inputs);
+    state->inputIndices = numbers(called.inputs.indices);
+    state->outputs = objects(outputs);
+    state->outputIndices = numbers(called.outputs.indices);
     state->procedure = @(procedure);
   }
   return Binding(std::move(state));
@@ -635,7 +776,8 @@ void Program::enqueue(const Binding &binding, const metal::SharedEvent &event, u
   const Api &api = impl_->api;
   @autoreleasepool {
     id native = (__bridge id)event.nativeHandle();
-    // The service shares the event by its Mach port, which an event of Metal's validation layer lacks.
+    // The service shares the event by its Mach port, which an event Metal's
+    // validation layer wraps lacks: it would raise an Objective-C exception.
     if (![native respondsToSelector:NSSelectorFromString(@"eventPort")])
       throw std::runtime_error("the Neural Engine cannot share a Metal event the validation layer wraps");
     id events = impl_->guarded("event creation", [&] {
@@ -659,9 +801,17 @@ void Program::enqueue(const Binding &binding, const metal::SharedEvent &event, u
       if (!result) fail("request creation", nil);
       return result;
     });
-    // An evaluation with shared events runs asynchronously and requires a completion handler.
+    // An evaluation with shared events runs asynchronously and requires a
+    // completion handler, which only reports the evaluation's result.
+    const auto completion = std::make_shared<Completion>();
+    completion->done = std::move(done);
     void (^report)(BOOL, NSError *) = ^(BOOL success, NSError *) {
-      done(success);
+      std::unique_lock lock(completion->mutex);
+#ifdef SPLASH_ANE_INSTRUMENTATION
+      if (!completion->result && success) ++armed().evaluations;
+#endif
+      if (!completion->result) completion->result = success;
+      completion->settle(std::move(lock));
     };
     const std::function<void()> evaluate = [impl = impl_, request] {
       impl->guarded("evaluation", [&] {
@@ -670,31 +820,42 @@ void Program::enqueue(const Binding &binding, const metal::SharedEvent &event, u
           fail("evaluation", error);
       });
     };
-    impl_->guarded("completion handler", [&] { [request setCompletionHandler:report]; });
+    try {
+      impl_->guarded("completion handler", [&] { [request setCompletionHandler:report]; });
 #ifdef SPLASH_ANE_INSTRUMENTATION
-    const auto poison = [event, wait, signal, output = bound.surfaces.back(), report] {
-      event.notify(wait, [event, signal, output, report] {
-        *static_cast<uint16_t *>(IOSurfaceGetBaseAddress(static_cast<IOSurfaceRef>(output.get()))) = 0x7c00;
-        event.signal(signal);
-        report(YES, nil);
-      });
-    };
-    const std::function<void()> lagged = [event, wait, evaluate, report, lag = impl_->faults.lag] {
-      event.notify(wait, [evaluate, report, lag] {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(lag).count()),
-                       dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                         try {
-                           evaluate();
-                         } catch (const std::exception &) {
-                           report(NO, nil);
-                         }
-                       });
-      });
-    };
-    evaluateWithFaults(impl_->faults, sequence, report, impl_->faults.lag.count() ? lagged : evaluate, poison);
+      const std::vector outputs(bound.surfaces.end() - bound.outputs.count, bound.surfaces.end());
+      const auto poison = [event, wait, signal, outputs, report] {
+        event.notify(wait, [event, signal, outputs, report] {
+          for (const std::shared_ptr<void> &output : outputs)
+            *static_cast<uint16_t *>(IOSurfaceGetBaseAddress(static_cast<IOSurfaceRef>(output.get()))) = 0x7c00;
+          event.signal(signal);
+          report(YES, nil);
+        });
+      };
+      const std::function<void()> lagged = [event, wait, evaluate, report, lag = impl_->faults.lag] {
+        event.notify(wait, [evaluate, report, lag] {
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(lag).count()),
+                         dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                           try {
+                             evaluate();
+                           } catch (const std::exception &) {
+                             report(NO, nil);
+                           }
+                         });
+        });
+      };
+      evaluateWithFaults(impl_->faults, sequence, report, impl_->faults.lag.count() ? lagged : evaluate, poison);
 #else
-    evaluate();
+      evaluate();
 #endif
+    } catch (...) {
+      std::lock_guard lock(completion->mutex);
+      completion->done = nullptr;
+      throw;
+    }
+    std::unique_lock lock(completion->mutex);
+    completion->queued = true;
+    completion->settle(std::move(lock));
   }
 }
 
@@ -729,6 +890,14 @@ void ProgramInstrumentation::arm(Faults faults) {
   std::lock_guard lock(armed().mutex);
   armed().faults = std::move(faults);
 }
+
+uint64_t ProgramInstrumentation::programs() noexcept { return armed().programs; }
+uint64_t ProgramInstrumentation::evaluations() noexcept { return armed().evaluations; }
+
+void ProgramInstrumentation::keepIn(std::filesystem::path directory) {
+  std::lock_guard lock(armed().mutex);
+  armed().cache = std::move(directory);
+}
 #endif
 
 std::optional<std::string> recall(std::string_view key) noexcept {
@@ -749,6 +918,15 @@ bool remember(std::string_view key, std::string_view line) noexcept {
     return true;
   } catch (const std::exception &) {
     return false;
+  }
+}
+
+void forget(std::string_view key) noexcept {
+  std::error_code error;
+  try {
+    std::filesystem::remove(rememberedFile(key), error);
+  } catch (const std::exception &) {
+    // The next start takes what is remembered.
   }
 }
 

@@ -162,9 +162,82 @@ enum class HostStepGpu : uint8_t {
   Awake,
 };
 
-// Orders a command against the CPU or another agent. A signal arrives even when the work before it fails. Metal fails
-// the command on a Wait unmet after supervision::kGpuWaitLimit; a host step's work may take longer. The work behind a
-// Hold is encoded with the rest and goes to the GPU once CommandTicket::proceed() was called; a command has at most one.
+// Orders a command against another agent, such as the Neural Engine, after
+// the first `before` of its dispatches. A Signal raises the event to `value`
+// once all earlier work has completed; a Wait holds all later work until the
+// event reaches `value`. A command is split into Metal command buffers at its
+// signals, so a signal is never held back behind the dispatches that follow
+// it, and a signal is delivered even when the work before it fails.
+//
+// Metal fails a Wait still unmet supervision::kGpuWaitLimit after its queue
+// reached it ("Caused GPU Timeout Error"), and the command with it. The queue
+// reaches a command's first wait as the command is submitted, or, after a
+// host step, once the step returned (below), whatever work runs ahead of it,
+// and each later one once the wait before it was met: the work between two
+// waits, with the agent's part, must end within it. Longer work, such as the
+// encodes of a prefill command's images, runs as a command of its own, or
+// beside a host step, which commits the wait after it once the agent has its
+// work (diffusion::AneBlock::finish).
+//
+// A Host step runs `work` on the CPU once all earlier work has completed and
+// holds all later work until it returned: the GPU raises a shared event the
+// backend creates for the command's host steps once the work before a step
+// has completed, and the backend's runner commits the buffers after the step
+// once it returned (the step's event and value are unused). So no GPU wait
+// spans the step, and its work may take longer than Metal's wait limit (an
+// expert load from a slow disk): only the watchdog bounds it
+// (CommandWatchdog). The runner also raises the GPU's event for an awake step
+// it gives up or that follows a failed buffer, as the step's spin waits for it
+// and the buffer may raise it late or never; every later step's GPU signal
+// follows the runner's. The work reads what the GPU wrote before it and
+// writes Shared buffers the GPU reads after it. With HostStepGpu::Awake, one
+// GPU thread spins from the end of the work before the step until the step
+// returned, so the GPU stays awake and starts the work after it without
+// waking, at full clocks, once the buffer after the step starts: for steps
+// about as short as the GPU's wake-up (a streamed decode load), not for long
+// ones, where the spin saves little. The spin,
+// host_step_wait of host-step.metallib beside the backend's metallib, sees the
+// CPU end it through a memory scope Metal's public headers leave out, so the
+// backend checks, before the first command with an awake step, that it does;
+// without that library, or if it does not, awake steps run as plain ones, with
+// a warning. The steps of the committed commands run in order on one thread of
+// the backend's while the submitting thread goes on, so `work` must not call
+// the backend: it touches buffer contents and its own state only. It may also
+// run after submitCommandAsync or wait() threw (its encoding failed after its
+// first buffers were committed, or the watchdog or a shutdown gave the command
+// up), so it owns what it touches. A step is skipped when the command buffer
+// before it failed, and so is every later step of its command, as are those
+// after a step whose work threw: a later step may build on what an earlier one
+// did (an expert load's later rounds on its first), and a command that failed
+// is given up.
+// A host step's `beside` dispatches, those right after it, run while its
+// work runs, in a buffer of their own after the step's signal, which waits for
+// nothing; the work after them waits for the step. They write nothing the
+// work reads, and use no 128-byte line, the GPU's cache line, of `writes`,
+// the buffers the work writes, which submission checks: a line the GPU read
+// while the step ran is unproven fresh in the buffer after the step, where
+// only the buffer's start makes what the CPU wrote visible. Nothing but
+// Metal's tracking of the buffers they use orders the work after the step,
+// the command's completion and its failure report after them: the work after
+// the step uses what they write (a MoE step's combine reads the outputs of its
+// passes beside the load). A step after a buffer of them that failed by its
+// turn is skipped too. No other event step comes among them.
+// The GPU work after a skipped step still runs, on what its buffers held, as
+// all work after a failed buffer runs on what it left, and the command fails
+// with the first failure; a step whose work threw names it (its ticket's
+// wait() throws its message). The failure also names, of the steps that ran,
+// the longest work and the longest pickup (from the end of the GPU work
+// before a step to its start), so that a failed command tells which step held
+// it up. Once a command completed without a failure, `timed`
+// gets the round trip of each of its host steps (HostStepTiming) on Metal's
+// completion thread; one that throws marks the backend unhealthy, as a
+// completion callback that throws does. A command run under dispatch
+// profiling reports no round trip. Once the work returned, `then` runs on the
+// runner right after the step let the work after it go: short CPU work the
+// GPU need not wait for and that would slow its start, such as reads begun in
+// the background; the runner takes the next step once it returned. The
+// command may have completed by then, so `then` must not throw: one that does
+// marks the backend unhealthy.
 struct EventStep {
   enum class Kind : uint8_t { Signal, Wait, Host, Hold };
 

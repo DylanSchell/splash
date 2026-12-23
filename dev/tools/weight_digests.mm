@@ -16,6 +16,8 @@
 // is refused before any image loads, naming the options.
 #import <Foundation/Foundation.h>
 
+#include "ParallelFor.hpp"
+#include "engine/MemoryPlan.hpp"
 #include "metal/MetalBackend.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
@@ -60,7 +62,7 @@ int main(int argc, char **argv) {
       for (const auto &image : images)
         if (image.bytes.empty()) throw std::runtime_error(std::string(image.component) + " holds no bytes");
       std::vector<std::string> digests(images.size());
-      model::parallelFor(images.size(), [&](size_t index, unsigned) {
+      parallelFor(images.size(), [&](size_t index, unsigned) {
         digests[index] = model::weightDigest(images[index].bytes);
       });
       std::cout << '[';

@@ -44,11 +44,13 @@ public:
   enum class Steps : uint8_t { One, Two };
   // A post norm is nonlinear in the whole output, so it runs once join() has added the ANE's part.
   enum class End : uint8_t { Residual, PostNorm };
-  // The queue depth of the ANE's client: a command of more evaluations stalls on it and fails.
-  static constexpr uint32_t kMostInFlight = 127;
-  // A command's last layer runs on the GPU alone.
+  // Whether a command of `steps` over `layers` FFN layers queues no more
+  // evaluations than the client holds (ane::Program::kMostInFlight), all of them
+  // as the GPU starts it (commit()): one a layer of each step, but a command's
+  // last layer, whose rows are read, runs on the GPU alone. Qwen3.8-27B's 64
+  // layers queue 126 in two steps.
   [[nodiscard]] static constexpr bool fits(uint32_t layers, Steps steps) noexcept {
-    return layers && uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= kMostInFlight;
+    return layers && uint64_t{layers - 1} * (steps == Steps::Two ? 2 : 1) <= ane::Program::kMostInFlight;
   }
   // The ANE's units for each kind of command; 0 for a kind the split takes none of.
   struct Shares final {
@@ -75,9 +77,10 @@ public:
   [[nodiscard]] static uint32_t rotateThreads(uint32_t hidden) noexcept;
   // The ANE takes from one to all but one of these units.
   [[nodiscard]] static uint32_t units(std::span<const SwiGluProjections> layers);
-  // Some Neural Engine compilers refuse a dimension past 16,384; the channels are the only one the share sets.
-  static constexpr uint32_t kMostAneChannels = 16384;
-  // The most of `units` the ANE takes within kMostAneChannels, all but one at most.
+  // The most of `units`, two or more, the ANE takes with a function's channels
+  // within what every Neural Engine compiles (ane::Program::kWidest), as they are
+  // the only dimension of a function the share sets (AneFfn.cpp): all but one of
+  // them at most.
   [[nodiscard]] static uint32_t limitedUnits(uint32_t units) noexcept;
   [[nodiscard]] static uint64_t plannedBytes(std::span<const SwiGluProjections> layers, Shares shares,
                                              End end = End::Residual);
@@ -126,7 +129,8 @@ public:
            metal::MetalBuffer output, uint32_t rows, const PostNorm *postNorm = nullptr);
   // Joins a step of the command, if not joined: waits for its ANE evaluation and adds its part to the output.
   void join(metal::CommandGraph &graph, uint32_t step = 0);
-  // Submits the command, then starts its evaluations; a submission that throws stops the split.
+  // Submits the command, then starts its evaluations, at most ane::Program::kMostInFlight. A submission that throws
+  // starts none and stops the split.
   [[nodiscard]] metal::CommandTicket commit(const metal::CommandGraph &graph, metal::CommandCompletion completion);
   // After the command committed last completed: false if its ANE work failed, so that its outputs are unusable.
   [[nodiscard]] bool finish(const metal::CommandTiming &timing = {});

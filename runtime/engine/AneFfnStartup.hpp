@@ -94,7 +94,20 @@ startAneFfn(const AneFfnModel &model, const AneFfnSetting &setting, RequestedCon
             const std::function<EngineMemoryPlanResult(uint64_t aneFfnBytes)> &planMemory,
             const std::function<bool()> &cancelled);
 
-// From the recalled calibration, or a new one where that was taken on a busier Mac. Fails as startAneFfn does.
+// The split a start left Pending (startAneFfn), once the engine's runtime has
+// prefilled a full chunk on the GPU alone in `prefillMilliseconds` of GPU
+// time, and how it came out, which it logs; the context and plan stay the
+// start's. It takes this Mac's calibration of the model, as recalled, unless
+// the calibration's mixer reads more than a tenth longer than the one this
+// start's prefill gives: one taken on a busier Mac. Else it is calibrated
+// (AneFfnStartup.cpp), the mixer the rest of that prefill's layer, and a
+// split it finds remembered, no split not: where the Neural Engine refuses a
+// split that gives it more channels than a function takes on every Mac
+// (ane::Program::kWidest), the calibration takes the units within
+// them before the refusal counts. The split judges itself against the
+// GPU alone as calibrated (ops::ane_ffn::Breaker), and a split that stops for
+// losing keeps the calibration; the Neural Engine's refusals count in a row
+// (ops::ane_ffn::Calibration). Fails as startAneFfn does.
 struct AneFfnFinished final {
   std::unique_ptr<ops::AneFfn> split;
   AneFfnOutcome outcome;

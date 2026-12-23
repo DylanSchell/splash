@@ -18,26 +18,34 @@ constant ushort kVisionPatchDim = 1536;  // 3 channels x 2 temporal x 16 x 16
 constant ushort kVisionGridSide = 48;    // learned position table is 48 x 48
 constant float kVisionRopeTheta = 10000.0f;
 
-// uint8 RGB (H, W, 3) to rows of (channel, temporal, row, col) features in [-1, 1], the one frame
-// repeated along the temporal dimension.
+// Patchify: uint8 RGB pixels (H, W, 3) of each frame, back to back, -> bf16
+// patch rows (tokens, 1536) in block-major token order with per-patch feature
+// order (channel, temporal, row, col). Normalization is mean 0.5 / std 0.5.
+// An image's single frame is duplicated across the temporal patch dimension,
+// which a video group's two fill in their order.
 
 kernel void vision_patchify(
     device const uchar *pixels [[buffer(0)]],
     device bfloat *patches [[buffer(1)]],
-    constant VisionGridParams &params [[buffer(2)]],
+    constant VisionGroupParams &params [[buffer(2)]],
     uint token [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
     uint2 position = merge_block_position(token, params.grid_width);
     uint image_width = params.grid_width * kVisionPatch;
+    // A frame's bytes; an image's one frame stands in both slots.
+    ulong frame_bytes = params.frames > 1
+        ? ulong(params.grid_height) * kVisionPatch * image_width * 3 : 0;
     device bfloat *row = patches + ulong(token) * kVisionPatchDim;
     for (uint feature = thread_index; feature < kVisionPatchDim;
          feature += 256) {
         uint channel = feature / (2 * kVisionPatch * kVisionPatch);
+        uint frame = feature / (kVisionPatch * kVisionPatch) % 2;
         uint within = feature % (kVisionPatch * kVisionPatch);
         uint patch_row = within / kVisionPatch;
         uint patch_col = within % kVisionPatch;
-        ulong pixel = (ulong(position.x * kVisionPatch + patch_row) *
+        ulong pixel = frame * frame_bytes +
+                      (ulong(position.x * kVisionPatch + patch_row) *
                            image_width +
                        position.y * kVisionPatch + patch_col) * 3 + channel;
         row[feature] = bfloat(float(pixels[pixel]) * (1.0f / 127.5f) - 1.0f);

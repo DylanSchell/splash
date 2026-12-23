@@ -13,7 +13,7 @@ CONTROL_PLANE_TESTS := kv-slot-format moe-formats ane-ffn-breaker engine-memory-
 # The CPU tests, in the order they run: engine-sim, the slowest, last.
 CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile teacher-logits \
 	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
-	video-frames safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
+	media-reader safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
 	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
 	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv $(CONTROL_PLANE_TESTS) \
@@ -198,9 +198,9 @@ $T/runtime-metrics: dev/tests/engine/runtime_metrics_test.cpp
 $T/memory-governor: dev/tests/engine/memory_governor_test.cpp
 $T/q8-paged-kv: dev/tests/engine/q8_paged_kv_test.cc
 $T/legacy-weight-cache: dev/tests/engine/legacy_weight_cache_test.cpp
-$T/video-frames: dev/tests/engine/video_frames_test.mm
+$T/media-reader: dev/tests/engine/media_reader_test.mm
 # What the test and the clip writer draw their clips with.
-$T/video-frames $T/write-test-clip: ENGINE_LINKFLAGS += -framework CoreGraphics -framework CoreText
+$T/media-reader $T/write-test-clip: ENGINE_LINKFLAGS += -framework CoreGraphics -framework CoreText
 $T/safetensors-checkpoint: dev/tests/engine/safetensors_checkpoint_test.cpp
 $T/family-values: dev/tests/engine/family_values_test.cpp
 $T/vision-preparation: dev/tests/engine/vision_preparation_test.cpp

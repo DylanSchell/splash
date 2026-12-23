@@ -1,5 +1,7 @@
 #include "model/WeightSource.hpp"
 #include "AwakeClock.hpp"
+#include "Checked.hpp"
+#include "HostMemory.hpp"
 #include "HostPages.hpp"
 #include "ReadsInFlight.hpp"
 
@@ -82,7 +84,11 @@ struct WeightSource::Impl {
   int file = -1;
   struct stat state{};
   uint64_t dataOffset = 0;
-  WeightReads reads;
+  std::atomic<WeightReads> reads{WeightReads::Cached};
+  Read read;  // of bytes that are in no file
+  Impl(std::string name, uint64_t bytes, Read read) : path(std::move(name)), read(std::move(read)) {
+    state.st_size = static_cast<off_t>(bytes);
+  }
   Impl(const std::filesystem::path &path, WeightReads reads) : path(path), reads(reads) {
     file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (file < 0) fail("unable to open", path);
@@ -97,11 +103,15 @@ struct WeightSource::Impl {
       throw std::runtime_error("weight source is not a regular file: " + path.string());
     }
   }
-  ~Impl() { close(file); }
+  ~Impl() {
+    if (file >= 0) close(file);
+  }
 };
 
 WeightSource::WeightSource(const std::filesystem::path &path, WeightReads reads)
     : impl_(std::make_unique<Impl>(path, reads)) {}
+WeightSource::WeightSource(std::string name, uint64_t bytes, Read read)
+    : impl_(std::make_unique<Impl>(std::move(name), bytes, std::move(read))) {}
 WeightSource::~WeightSource() = default;
 const std::filesystem::path &WeightSource::path() const noexcept { return impl_->path; }
 int WeightSource::descriptor() const noexcept { return impl_->file; }
@@ -116,12 +126,17 @@ void WeightSource::setDataOffset(uint64_t offset) {
   impl_->dataOffset = offset;
 }
 uint64_t WeightSource::dataOffset() const noexcept { return impl_->dataOffset; }
+void WeightSource::setReads(WeightReads reads) const {
+  if (impl_->read || impl_->reads.exchange(reads) == reads) return;
+  if (fcntl(impl_->file, F_NOCACHE, reads == WeightReads::Uncached)) fail("unable to set how to read", impl_->path);
+}
 void WeightSource::readData(uint64_t offset, std::span<uint8_t> bytes, SourceRead read) const {
   if (offset > std::numeric_limits<uint64_t>::max() - impl_->dataOffset)
     throw std::overflow_error("weight read offset overflow");
   readFile(impl_->dataOffset + offset, bytes, read);
 }
 void WeightSource::readFile(uint64_t offset, std::span<uint8_t> bytes, SourceRead read) const {
+  if (impl_->read) return impl_->read(offset, bytes);
   const ReadsInFlight::Read listed(impl_->path.native(), offset, bytes.size());
   try {
     if (read == SourceRead::Blocks && impl_->reads == WeightReads::Uncached &&
@@ -134,6 +149,7 @@ void WeightSource::readFile(uint64_t offset, std::span<uint8_t> bytes, SourceRea
   }
 }
 void WeightSource::checkUnchanged() const {
+  if (impl_->read) return;
   struct stat current{};
   if (fstat(impl_->file, &current)) fail("unable to stat", impl_->path);
   const struct stat &opened = impl_->state;
@@ -156,23 +172,36 @@ std::shared_ptr<const WeightSource> reopenWeightSource(const WeightSource &sourc
 }
 
 std::optional<FileCacheSample> sampleFileCache() noexcept {
-  uint32_t level = 0, floor = 0;
-  size_t levelSize = sizeof(level), floorSize = sizeof(floor);
-  if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &levelSize, nullptr, 0) ||
-      levelSize != sizeof(level) || sysctlbyname("vm.vm_page_filecache_min", &floor, &floorSize, nullptr, 0) ||
-      floorSize != sizeof(floor))
+  uint32_t level = 0;
+  size_t levelSize = sizeof(level);
+  if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &levelSize, nullptr, 0) || levelSize != sizeof(level))
     return std::nullopt;
-  const auto free = liveHostPages("vm.page_free_count"), fileBacked = liveHostPages("vm.page_pageable_external_count");
-  if (!free || !fileBacked) return std::nullopt;
-  const uint64_t page = static_cast<uint64_t>(getpagesize());
+  const std::optional<HostPageCounts> pages = sampleHostPages();
+  const std::optional<uint64_t> floor = fileCacheFloorPages();
+  if (!pages || !floor) return std::nullopt;
+  const uint64_t pageSize = pages->pageSize;
+  uint64_t fileBackedPages = pages->counts.external_page_count,
+           freePages = saturatingSubtract(pages->counts.free_count, pages->counts.speculative_count);
+  // host_statistics64 answers up to a second late; prefer macOS's live counters when it reports them.
+  const auto liveFree = liveHostPages("vm.page_free_count"),
+             liveFileBacked = liveHostPages("vm.page_pageable_external_count");
+  if (liveFree && liveFileBacked) {
+    freePages = *liveFree;
+    fileBackedPages = *liveFileBacked;
+  }
   return FileCacheSample{.normalPressure = level == 1, // DISPATCH_MEMORYPRESSURE_NORMAL
-                         .fileBackedBytes = *fileBacked * page,
-                         .floorBytes = floor * page,
-                         .freeBytes = *free * page};
+                         .fileBackedBytes = fileBackedPages * pageSize,
+                         .floorBytes = *floor * pageSize,
+                         .freeBytes = freePages * pageSize};
 }
 
 bool fileCacheRoom(const FileCacheSample &sample) noexcept {
   return sample.normalPressure && sample.fileBackedBytes >= sample.floorBytes;
+}
+
+bool fileCacheHolds(const FileCacheSample &sample, uint64_t bytes) noexcept {
+  return sample.normalPressure &&
+         sample.fileBackedBytes + sample.freeBytes >= std::max(sample.floorBytes, bytes + bytes / 4);
 }
 
 TableFileCache tableFileCacheOf(TableFileCache asked, bool planes, uint64_t physicalMemoryBytes) noexcept {

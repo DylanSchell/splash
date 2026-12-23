@@ -1,7 +1,14 @@
 #pragma once
 
-// Deterministic test clips: a red circle crossing the frame, a counter in digits below it, and the
-// frame's index as eight black or white blocks along the top, the highest bit at the left.
+// Short clips of drawn frames, written with AVFoundation's writer, for the
+// video decoder's test (dev/tests/engine/media_reader_test.mm) and for
+// asking a model about a video (write_test_clip.mm): on white, a red circle
+// that crosses the frame from left to right over the clip, below it the
+// second (or the frame) the frame shows in large black digits, counted from
+// 0, and along its top edge the frame's index in eight black or white
+// blocks, the highest bit at the left, which a test reads back from a
+// decoded frame (clipFrameIndex). Nothing is random: the same clip writes
+// the same frames.
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreText/CoreText.h>
@@ -23,13 +30,29 @@ struct TestClip final {
   uint32_t height = 240;
   uint32_t fps = 10;
   uint32_t frames = 80;
-  // Clockwise quarter turns of the track's transform.
+  // From this frame on each lasts twice as long, as where a screen recording's
+  // picture changes less often.
+  uint32_t slowFrom = UINT32_MAX;
+  // The track's transform: its frames shown turned clockwise by this many
+  // quarter turns, as a phone held upright stores them.
   uint32_t quarterTurns = 0;
   bool countsFrames = false;
   // The index blocks still count the frames up.
   bool reversed = false;
+  // In HDR as a phone's: HLG.
+  bool hdr = false;
+  // The width of a pixel as a player shows it over its height, and the size of
+  // the part it shows (the clean aperture), in the middle of the frame, if not all.
+  CMVideoDimensions pixelAspect{1, 1};
+  CMVideoDimensions aperture{0, 0};
 };
 
+// When a frame is shown, in frames of the clip's rate.
+inline uint32_t clipFrameTime(const TestClip &clip, uint32_t frame) {
+  return frame + (frame > clip.slowFrom ? frame - clip.slowFrom : 0);
+}
+
+// The blocks of a frame's index fill the top tenth of the frame.
 inline constexpr uint32_t kClipIndexBits = 8;
 
 inline void drawClipFrame(CGContextRef context, const TestClip &clip, uint32_t frame) {
@@ -82,12 +105,30 @@ inline void writeTestClip(const TestClip &clip) {
     // Frames stored out of presentation order, as most cameras' are.
     AVVideoAllowFrameReorderingKey : @YES,
   };
-  NSDictionary *settings = @{
+  NSMutableDictionary *settings = [@{
     AVVideoCodecKey : clip.codec,
     AVVideoWidthKey : @(clip.width),
     AVVideoHeightKey : @(clip.height),
     AVVideoCompressionPropertiesKey : compression,
-  };
+  } mutableCopy];
+  if (clip.hdr)
+    settings[AVVideoColorPropertiesKey] = @{
+      AVVideoColorPrimariesKey : AVVideoColorPrimaries_ITU_R_2020,
+      AVVideoTransferFunctionKey : AVVideoTransferFunction_ITU_R_2100_HLG,
+      AVVideoYCbCrMatrixKey : AVVideoYCbCrMatrix_ITU_R_2020,
+    };
+  if (clip.pixelAspect.width != clip.pixelAspect.height)
+    settings[AVVideoPixelAspectRatioKey] = @{
+      AVVideoPixelAspectRatioHorizontalSpacingKey : @(clip.pixelAspect.width),
+      AVVideoPixelAspectRatioVerticalSpacingKey : @(clip.pixelAspect.height),
+    };
+  if (clip.aperture.width)
+    settings[AVVideoCleanApertureKey] = @{
+      AVVideoCleanApertureWidthKey : @(clip.aperture.width),
+      AVVideoCleanApertureHeightKey : @(clip.aperture.height),
+      AVVideoCleanApertureHorizontalOffsetKey : @0,
+      AVVideoCleanApertureVerticalOffsetKey : @0,
+    };
   AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
                                                                  outputSettings:settings];
   input.expectsMediaDataInRealTime = NO;
@@ -133,7 +174,7 @@ inline void writeTestClip(const TestClip &clip) {
     drawClipFrame(context, clip, frame);
     CGContextRelease(context);
     CVPixelBufferUnlockBaseAddress(buffer, 0);
-    const bool appended = [adaptor appendPixelBuffer:buffer withPresentationTime:CMTimeMake(frame, clip.fps)];
+    const bool appended = [adaptor appendPixelBuffer:buffer withPresentationTime:CMTimeMake(clipFrameTime(clip, frame), clip.fps)];
     CVPixelBufferRelease(buffer);
     if (!appended)
       throw std::runtime_error("cannot write a frame of " + clip.path.string() + ": " +

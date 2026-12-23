@@ -7,8 +7,6 @@
 
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
-#include <mach/mach_host.h>
-#include <mach/vm_statistics.h>
 #include <sys/sysctl.h>
 
 #include <algorithm>
@@ -20,28 +18,15 @@ namespace splash::engine {
 
 namespace {
 
-// What the compressor keeps of a page is estimated from its ratio so far; at most half of the pages count as freed.
-uint64_t compressionSavings(const HostMemoryPages &pages) noexcept {
-  if (!pages.compressor || pages.compressed / 2 >= pages.compressor) return pages.anonymous / 2;
-  if (pages.compressed <= pages.compressor) return 0;
-  return pages.anonymous -
-         static_cast<uint64_t>(static_cast<unsigned __int128>(pages.anonymous) * pages.compressor / pages.compressed);
+// The host's spare memory above its spare reserve, beside `reservedBytes`
+// being allocated: the room growth no request in service needs takes from.
+uint64_t spareHeadroom(const HostMemory &host, uint64_t spareReserveBytes, uint64_t reservedBytes) noexcept {
+  return saturatingSubtract(saturatingSubtract(host.spare, spareReserveBytes), reservedBytes);
 }
 
-// False when macOS does not report them.
-bool sampleHostPages(vm_statistics64_data_t &pages, vm_size_t &pageSize) noexcept {
-  mach_port_t host = mach_host_self();
-  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-  const kern_return_t pageResult = host_page_size(host, &pageSize);
-  const kern_return_t pagesResult =
-      pageResult == KERN_SUCCESS
-          ? host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&pages), &count)
-          : pageResult;
-  mach_port_deallocate(mach_task_self(), host);
-  return pagesResult == KERN_SUCCESS && pageSize;
-}
-
-// The host judges memory that a lane in service needs in any case as that lane's growth.
+// The class whose rule the host applies to a claim: memory a lane in
+// service takes in any case (ClaimSpec::laneNeeds) it judges as the lane's
+// growth.
 ClaimClass hostClass(const ClaimSpec &spec) noexcept { return spec.laneNeeds ? ClaimClass::InService : spec.cls; }
 
 // Swapping makes room, but not beside what other programs hold wired.
@@ -51,35 +36,17 @@ bool holds(const HostMemory &host, uint64_t reserveBytes, uint64_t bytes = 0) no
 
 } // namespace
 
-HostMemory estimateHostMemory(HostMemoryPages statistics, uint64_t pageSize,
-                              bool compression) noexcept {
-  // free_count includes the speculative pages, which external_page_count counts again.
-  if (!pageSize || statistics.speculative > statistics.free) return {};
-  uint64_t pages = statistics.free - statistics.speculative;
-  for (uint64_t reclaimable : {statistics.fileBacked, statistics.purgeable})
-    if (!checkedAdd(pages, reclaimable, pages)) return {};
-  // The anonymous pages include the purgeable ones, counted whole above.
-  statistics.anonymous = saturatingSubtract(statistics.anonymous, statistics.purgeable);
-  const uint64_t credit = compression ? compressionSavings(statistics) : 0;
-  uint64_t available = 0, swappable = 0;
-  if (!checkedAdd(pages, credit, available) || !checkedMultiply(available, pageSize, available) ||
-      !checkedAdd(statistics.anonymous - credit, statistics.compressor, swappable) ||
-      !checkedMultiply(swappable, pageSize, swappable))
-    return {};
-  return {available, (pages + credit / 2) * pageSize, swappable};
-}
-
 std::optional<HostMemory> queryHostMemory() noexcept {
-  vm_size_t pageSize = 0;
-  vm_statistics64_data_t statistics{};
-  if (!sampleHostPages(statistics, pageSize)) return std::nullopt;
-  HostMemoryPages pages{.free = statistics.free_count,
-                        .speculative = statistics.speculative_count,
-                        .fileBacked = statistics.external_page_count,
-                        .purgeable = statistics.purgeable_count,
-                        .anonymous = statistics.internal_page_count,
-                        .compressor = statistics.compressor_page_count,
-                        .compressed = statistics.total_uncompressed_pages_in_compressor};
+  const std::optional<HostPageCounts> sampled = sampleHostPages();
+  if (!sampled) return std::nullopt;
+  HostMemoryPages pages{.free = sampled->counts.free_count,
+                        .speculative = sampled->counts.speculative_count,
+                        .fileBacked = sampled->counts.external_page_count,
+                        .purgeable = sampled->counts.purgeable_count,
+                        .anonymous = sampled->counts.internal_page_count,
+                        .compressor = sampled->counts.compressor_page_count,
+                        .compressed = sampled->counts.total_uncompressed_pages_in_compressor};
+  // host_statistics64 answers up to a second late; prefer macOS's live counters when it reports them.
   const auto free = liveHostPages("vm.page_free_count"), fileBacked = liveHostPages("vm.page_pageable_external_count"),
              purgeable = liveHostPages("vm.page_purgeable_count"),
              anonymous = liveHostPages("vm.page_pageable_internal_count");
@@ -91,7 +58,8 @@ std::optional<HostMemory> queryHostMemory() noexcept {
     pages.anonymous = *anonymous;
   }
   return estimateHostMemory(
-      pages, pageSize, querySystemMemoryPressure().value_or(MemoryPressure::Critical) != MemoryPressure::Critical);
+      pages, sampled->pageSize,
+      querySystemMemoryPressure().value_or(MemoryPressure::Critical) != MemoryPressure::Critical);
 }
 
 HostTelemetry hostTelemetryOf(const task_vm_info &task, const vm_statistics64 &pages, uint64_t fileCacheMinimumPages,
@@ -108,15 +76,10 @@ std::optional<HostTelemetry> queryHostTelemetry() noexcept {
   mach_msg_type_number_t taskCount = TASK_VM_INFO_COUNT;
   if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&task), &taskCount) != KERN_SUCCESS)
     return std::nullopt;
-  vm_size_t pageSize = 0;
-  vm_statistics64_data_t pages{};
-  uint32_t fileCacheMinimum = 0;
-  size_t size = sizeof(fileCacheMinimum);
-  if (!sampleHostPages(pages, pageSize) ||
-      sysctlbyname("vm.vm_page_filecache_min", &fileCacheMinimum, &size, nullptr, 0) != 0 ||
-      size != sizeof(fileCacheMinimum))
-    return std::nullopt;
-  return hostTelemetryOf(task, pages, fileCacheMinimum, pageSize);
+  const std::optional<HostPageCounts> pages = sampleHostPages();
+  const std::optional<uint64_t> fileCacheMinimum = fileCacheFloorPages();
+  if (!pages || !fileCacheMinimum) return std::nullopt;
+  return hostTelemetryOf(task, pages->counts, *fileCacheMinimum, pages->pageSize);
 }
 
 std::optional<MemoryPressure> querySystemMemoryPressure() noexcept {

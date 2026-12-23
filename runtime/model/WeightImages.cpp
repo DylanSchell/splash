@@ -1,9 +1,9 @@
 #include "model/WeightImages.hpp"
 
-#include <dispatch/dispatch.h>
+#include "Bfloat16.hpp"
 
 #include <algorithm>
-#include <atomic>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -122,31 +122,20 @@ std::vector<WeightImages::Contents> WeightImages::contents() const {
   return result;
 }
 
-unsigned loadThreads() noexcept { return std::max(1u, std::thread::hardware_concurrency()); }
-
-void parallelFor(size_t count, const std::function<void(size_t index, unsigned thread)> &task) {
-  struct Work {
-    Work(const std::function<void(size_t, unsigned)> &task, size_t count) : task(task), count(count) {}
-    const std::function<void(size_t, unsigned)> &task;
-    const size_t count;
-    std::atomic<size_t> next{0};
-    std::atomic<bool> failed{false};
-    std::mutex failureMutex;
-    std::exception_ptr failure;
-  } work(task, count);
-  dispatch_apply_f(std::min<size_t>(count, loadThreads()), DISPATCH_APPLY_AUTO, &work, [](void *context, size_t thread) {
-    auto &work = *static_cast<Work *>(context);
-    for (size_t index; !work.failed.load(std::memory_order_relaxed) && (index = work.next++) < work.count;) {
-      try {
-        work.task(index, static_cast<unsigned>(thread));
-      } catch (...) {
-        std::lock_guard lock(work.failureMutex);
-        if (!work.failure) work.failure = std::current_exception();
-        work.failed = true;
-      }
+void writeGdnDecay(const uint8_t *values, uint64_t count, bool bfloat16, uint8_t *to) {
+  for (uint64_t i = 0; i < count; ++i) {
+    float logarithm;
+    if (bfloat16) {
+      uint16_t bits;
+      std::memcpy(&bits, values + 2 * i, 2);
+      logarithm = widenBfloat16(bits);
+    } else {
+      std::memcpy(&logarithm, values + 4 * i, 4);
     }
-  });
-  if (work.failure) std::rethrow_exception(work.failure);
+    const auto decay = static_cast<float>(-std::exp(static_cast<double>(logarithm)));
+    if (!std::isfinite(decay)) throw std::runtime_error("non-finite GDN decay");
+    std::memcpy(to + 4 * i, &decay, 4);
+  }
 }
 
 void zeroUnwritten(std::span<uint8_t> image, std::vector<std::pair<uint64_t, uint64_t>> extents) {
