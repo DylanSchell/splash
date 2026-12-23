@@ -76,7 +76,7 @@ ENGINE_MODEL_BOUNDARY = frozenset(
 # Top down: each layer's sources (a directory, a file, or "/*", the files directly in
 # one) and the layers they may include. The most specific member holds a source.
 LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
-    ("frontend", ("server/", "splash", "install/", "app/"), ()),
+    ("frontend", ("server/", "splash", "install/", "app/", "comfyui/"), ()),
     (
         "startup",
         ("runtime/main.mm",),
@@ -460,6 +460,7 @@ def check_package_imports() -> list[str]:
         "install/models.py",
         "install/local.py",
         "install/cached.py",
+        "install/comfyui_models.py",
         "install/families.py",
     }
     errors = []
@@ -506,6 +507,23 @@ def check_package_imports() -> list[str]:
     return errors
 
 
+def check_plugin_imports() -> list[str]:
+    # The nodes for ComfyUI run in ComfyUI's Python, which finds no package of
+    # Splash's: they reach the engine through its messages alone
+    # (docs/steps.md). `server` is a module of ComfyUI's there, whose
+    # PromptServer they tell the page through.
+    errors = []
+    for path in sorted((ROOT / "comfyui").rglob("*.py")):
+        modules = imported_modules(ast.parse(path.read_text()), path.parent.name)
+        errors += [
+            f"{relative(path)}: imports {module}, which ComfyUI's Python has not"
+            for module in sorted(modules)
+            if module.split(".")[0] in ("install", "dev", "server")
+            and module not in ("server", "server.PromptServer")
+        ]
+    return errors
+
+
 def check_workflows() -> list[str]:
     # CI installs public models alone, which need no token, and a token a
     # workflow passes reaches every program its job runs.
@@ -539,7 +557,8 @@ def check_frontend() -> list[str]:
 
 
 def check() -> list[str]:
-    errors = check_server_dependencies() + check_package_imports() + check_workflows()
+    errors = check_server_dependencies() + check_package_imports()
+    errors += check_plugin_imports() + check_workflows()
     client_names = re.compile(r"\b(?:Claude Code|OpenCode|Codex|Hermes)\b", re.I)
 
     for path in production_sources():

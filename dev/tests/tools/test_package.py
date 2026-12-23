@@ -293,6 +293,7 @@ class PackageTests(unittest.TestCase):
                 {
                     Path(importlib.util.cache_from_source(source)): 0b01
                     for source in stage.rglob("*.py")
+                    if package.PLUGIN not in source.as_posix()
                 },
             )
             # Neither pip nor the smoke tests see the build Mac's user site-packages.

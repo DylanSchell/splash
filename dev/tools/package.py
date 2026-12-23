@@ -26,6 +26,8 @@ REPOSITORY = "incoai/splash"
 ENGINE_FILES = ("splash", "splash.metallib")
 # A Metal compiler that refuses the host-step kernel leaves none, and none is needed.
 OPTIONAL_ENGINE_FILES = ("host-step.metallib",)
+# The ComfyUI plugin, for ComfyUI's own Python.
+PLUGIN = "comfyui/comfyui-splash"
 # Imports that exercise the staged runtime's native libraries, among them what
 # Splash loads only once it is needed, and Splash's own entry modules, run from
 # the runtime's directory. Pillow says that its color library does not load only
@@ -79,7 +81,7 @@ def stage_runtime(destination, version, checkout=None):
     """Copy into destination what git tracks of the installer and the server, so no
     stray file or token, and the built engine, and write its release.json, with checkout
     for the command line's archive."""
-    tracked = git("ls-files", "-z", "--", "install", "server", *LICENSE_FILES)
+    tracked = git("ls-files", "-z", "--", "install", "server", "comfyui", *LICENSE_FILES)
     for name in tracked.split("\0")[:-1]:
         (destination / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, destination / name)
@@ -153,13 +155,16 @@ def build_runtime(destination, version, checkout=None):
             "compileall",
             "-q",
             "--invalidation-mode=unchecked-hash",
-            "-x/transformers/models/",
+            f"-x/transformers/models/|/{PLUGIN}/",
             f"-s{destination}",
             str(destination),
         ],
         env={"PYTHONHASHSEED": "0"},
         check=True,
     )
+    # That Python writes bytecode, which would break the runtime's signature. A file
+    # where it would make the folder for it has it load the plugin without.
+    (destination / PLUGIN / "__pycache__").touch()
 
 
 def formula(version, url, checksum, macos_min):
