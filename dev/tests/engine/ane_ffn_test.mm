@@ -1,4 +1,39 @@
-// The prefill FFN's Neural Engine split (ops/AneFfn.cpp) against CPU references and the GPU alone.
+// The prefill FFN's Neural Engine split (ops/AneFfn.cpp, kernels/prefill/ane_ffn.metal):
+// - inputs: ane_ffn_rotate and ane_ffn_pack turn bf16 rows into the ANE's channel-major int8 segments at their stride
+//   and the rows' scales, as a CPU rotation of the rows does, rows of 5,120 values and Muse Glimmer's of 6,656;
+// - weights: ane_ffn_row_scale_gguf and ane_ffn_weights_gguf turn the rows of every image format (the GGUF formats
+//   and MLX's affine ones) into int8 rows at their stride and their scales at theirs, rotated in either block, as a
+//   CPU rotation of their dequantized values does; rows of zeros take a normal scale and codes of 0;
+// - join: ane_ffn_join adds the ANE's channel-major partial rows, scaled in fp32, to the chunk's output rows and to no
+//   others, and flags a value of the chunk's rows that is not finite;
+// - the split: which layers, units and chunks it takes; for three layers of MLX af4g64 and of mixed GGUF formats,
+//   Metal allocates what plannedBytes plans, and chunks of the fewest rows, of a count between two functions and of the
+//   most rows compute what the GPU computes alone within int8's error, as do quiet rows, whose intermediate values
+//   fp16 barely holds, and rows of a hidden channel of about 1e5; commands in two pipelined steps compute bit for bit
+//   what their halves compute as commands of one step, and within int8's error what the GPU computes alone, and a
+//   step joins before the next and the commit; verify() passes every function of either
+//   model and fails a function bound to another's procedure; layers it is given out of order are refused, and it keeps
+//   what it needs of the layers it was built from; an infinity in the ANE's output stops it; its program unloaded for
+//   the idle release and loaded again computes what it computed before, and a command encoded or in flight refuses the
+//   release; layers of Muse Glimmer's shape whose outputs pass a post norm compute through the split what the GPU
+//   computes alone with the same norms within int8's error, in one step and two;
+// - faults: each fault of the ANE's evaluations (ane/ProgramInstrumentation.hpp) at each layer of chunks of three
+//   sizes, and a program that does not load again after the idle release, stop the split without failing the Metal
+//   command or throwing, and the GPU alone then computes what it computes on its own; a failed evaluation in
+//   calibration's timing throws the Neural Engine's refusal, as verify() does; a Neural Engine slower than the
+//   GPU alone pauses the split at its first command, whose results stay usable, and the probe after the pause stops
+//   it; a command whose submission throws starts no evaluation and stops the split; an evaluation that signals the
+//   shared event below its value leaves the value as it is;
+// - the program (runtime/ane/Program.mm): an invalid MIL, a function it lacks and a binding short of an input or an
+//   output fail as std::exceptions; a limit that runs out and an interrupted wait end the wait, after which a program
+//   still comes up; unload() and load() round-trip, and load() does not compile; the cache writes a file of other bytes
+//   again and leaves no partial file when it cannot write one.
+// The kernels round where the CPU may not (fast-math rsqrt and division, fused multiply-adds), so an int8 value may
+// differ by one and a scale by its last bit. The split runs on the Neural Engine, which every Apple Silicon Mac has.
+// Metal's validation layer wraps the shared event that orders the split's GPU and ANE work in one the ANE cannot
+// share, so `kernels` runs the first three checks, which test-engine-metal validates, and `split`, `faults` and
+// `program` the others. The binary links the instrumented Program, whose faults only `faults` and two checks of
+// `split` arm.
 #include "AneProgramFixture.hpp"
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
@@ -1283,8 +1318,11 @@ void programs(AneSum &sum, const std::filesystem::path &cache) {
   message = thrown<std::invalid_argument>([&] { static_cast<void>(program.procedure("none")); });
   if (message.find("no function none") == std::string::npos) fail("a function the program lacks: " + message);
   message = thrown<std::invalid_argument>(
-      [&] { static_cast<void>(program.bind(program.procedure("sum"), sum.oneInput(), sum.output())); });
+      [&] { static_cast<void>(program.bind(program.procedure("sum"), sum.oneInput(), {&sum.output(), 1})); });
   if (message.find("input count") == std::string::npos) fail("a binding of one input short: " + message);
+  message = thrown<std::invalid_argument>(
+      [&] { static_cast<void>(program.bind(program.procedure("sum"), std::vector(2, sum.output()), {})); });
+  if (message.find("output count") == std::string::npos) fail("a binding without its output: " + message);
   const Program::Binding binding = sum.bind(program, "sum");
   evaluates(sum, program, binding, "an evaluation");
   section("program: an invalid MIL, a function it lacks and a binding of one input short throw; it evaluates");

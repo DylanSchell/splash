@@ -7,6 +7,7 @@
 #include "ops/Normalization.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -270,6 +271,14 @@ public:
   void encode(metal::CommandGraph &graph, ImageGrid grid,
               const metal::MetalBuffer &pixels,
               const metal::MetalBuffer &embeddings, EncoderBlocks blocks) const override;
+  // encode() that calls `tap` once each block is encoded, with the residual
+  // stream the block leaves, fp32 [patch][hiddenSize] in the merger's order,
+  // for dispatches the caller adds to read it there: Qwen3-VL's DeepStack.
+  // The caller may also submit `graph` there and leave it empty.
+  using Tap = std::function<void(uint32_t block, const metal::MetalBuffer &hidden)>;
+  void encode(metal::CommandGraph &graph, ImageGrid grid,
+              const metal::MetalBuffer &pixels,
+              const metal::MetalBuffer &embeddings, EncoderBlocks blocks, const Tap &tap) const;
 
 private:
   enum class Scratch : uint32_t {

@@ -2,17 +2,27 @@
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <utility>
 
 namespace splash::ane {
 
-// Faults that tests inject into Programs; only the build with SPLASH_ANE_INSTRUMENTATION defines them.
+// Faults tests inject into Programs, to check how their users meet the
+// service's failures, and what tells them that a user ran on the Neural
+// Engine and what it kept. Only the instrumented build of Program.mm
+// (SPLASH_ANE_INSTRUMENTATION) defines this; production binaries never link
+// it.
 class ProgramInstrumentation final {
 public:
   // Evaluations are numbered by their enqueue() call, from 1; 0 names none.
   struct Faults final {
-    // The method whose expected type encoding is changed, as "-[_ANEClient loadModel:options:qos:error:]".
+    // Construction throws Refused from the service's queue, as a failed
+    // compilation does.
+    bool construction = false;
+    // Construction checks the framework again with the expected type encoding
+    // of this method, as "-[_ANEClient loadModel:options:qos:error:]", made
+    // one no method has.
     std::string changedMethod;
     // The step of guarded() that raises an NSException, as "load".
     std::string raiseAt;
@@ -23,13 +33,23 @@ public:
     std::chrono::milliseconds delay{0};
     // Every evaluation starts this long after its event reaches its wait.
     std::chrono::milliseconds lag{0};
-    // Writes an fp16 infinity as its output's first value and reports success.
+    // The evaluation that does not run but, once its event reaches its wait,
+    // writes an fp16 infinity as the first value of each output, raises the
+    // event and reports success, as one whose outputs overflowed would.
     uint64_t poisonedEvaluation = 0;
     // bind() of the first function binds the second's procedure.
     std::pair<std::string, std::string> swappedBinding;
   };
   // Applies to the next Program constructed, and to it alone.
   static void arm(Faults faults);
+
+  // The Programs that this process has asked macOS for so far.
+  [[nodiscard]] static uint64_t programs() noexcept;
+  // The evaluations of all Programs that have succeeded so far.
+  [[nodiscard]] static uint64_t evaluations() noexcept;
+  // Has cacheDirectory() name `directory` from now on, or the user's again if
+  // it is empty.
+  static void keepIn(std::filesystem::path directory);
 };
 
 } // namespace splash::ane

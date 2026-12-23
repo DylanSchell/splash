@@ -173,12 +173,18 @@ Vision::Vision(metal::MetalBackend &backend, const VisionWeights &model,
 void Vision::encode(CommandGraph &graph, ImageGrid grid,
                     const MetalBuffer &pixels,
                     const MetalBuffer &embeddings, EncoderBlocks blocks) const {
+  encode(graph, grid, pixels, embeddings, blocks, {});
+}
+
+void Vision::encode(CommandGraph &graph, ImageGrid grid,
+                    const MetalBuffer &pixels,
+                    const MetalBuffer &embeddings, EncoderBlocks blocks, const Tap &tap) const {
   const VisionLayout &layout = model_.layout;
   if (!grid.valid() || grid.patches() > maximumPatches_) {
     throw std::invalid_argument("image grid exceeds the vision encoder");
   }
-  if (grid.frames != 1)
-    throw std::invalid_argument("the vision encoder takes images of one frame");
+  if (grid.pool != 1)
+    throw std::invalid_argument("the vision encoder pools no patches");
   const auto tokens = static_cast<uint32_t>(grid.patches());
   requireBytes(pixels, grid.pixelBytes(layout.patchSize), "image pixel");
   requireBytes(embeddings, uint64_t{grid.mergedTokens()} * layout.outputHiddenSize * kBf16Bytes,
@@ -204,8 +210,8 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   const MetalBuffer &context = scratch(Scratch::Context);
 
   if (!blocks.first) {
-    graph.add("vision_patchify", {pixels, scratch(Scratch::Patches)}, gridParams,
-              {tokens, 1, 1});
+    graph.add("vision_patchify", {pixels, scratch(Scratch::Patches)},
+              VisionGroupParams{grid.height, grid.width, grid.frames, grid.pool}, {tokens, 1, 1});
     // The positions start the residual stream the patch embedding adds to.
     graph.add("vision_prepare_positions",
               {model_.positionTable, hidden, scratch(Scratch::RopeCos),
@@ -232,6 +238,7 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
                scratch(Scratch::Intermediate), tokens, DenseEpilogue::GeluTanh);
     dense_.add(graph, block.downProjection, hiddenSize, layout.paddedIntermediateSize,
                scratch(Scratch::Intermediate), hidden, tokens, DenseEpilogue::Residual);
+    if (tap) tap(index, hidden);
   }
 
   if (blocks.end < layout.depth)

@@ -487,7 +487,8 @@ struct ModelCapabilities final {
   std::optional<SparseKvShape> sparseKv;
   // The side of a square image patch.
   uint32_t imagePatchPixels = ops::kImagePatchPixels;
-  // The pool of a video's two frames; 0 for a tower that takes no video.
+  // The pool of a video's temporal group, a span of two frames, its tower's
+  // (ops::VisionLayout::videoPool); 0 for a model that takes no video.
   uint32_t videoPool = 0;
   // Whether a text token stands between two rows of an image's.
   bool imageRowBreaks = false;

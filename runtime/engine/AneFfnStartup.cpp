@@ -140,7 +140,10 @@ std::optional<std::string> failed(const AneFfnModel &model, const std::function<
   }
 }
 
-// Runs `step` again with `most` lowered where the ANE refuses more: larger functions compile on some Macs only.
+// `step`, which compiles a split that gives the ANE `aneUnits` within
+// `most`, run again with `most` the units within ane::Program::kWidest
+// where the Neural Engine refuses it and those were more, before the refusal
+// counts: functions of more compile on some Macs only.
 template <class Step> auto withinLimit(const AneFfnModel &model, uint32_t &most, uint32_t aneUnits, const Step &step) {
   try {
     return step();
@@ -148,7 +151,7 @@ template <class Step> auto withinLimit(const AneFfnModel &model, uint32_t &most,
     if (std::min(aneUnits, most) <= ops::AneFfn::limitedUnits(model.units)) throw;
   }
   most = ops::AneFfn::limitedUnits(model.units);
-  logLine("The Neural Engine refused the FFN split's functions of more than ", grouped(ops::AneFfn::kMostAneChannels),
+  logLine("The Neural Engine refused the FFN split's functions of more than ", grouped(ane::Program::kWidest),
           " channels; the split takes ", most, " of its ", model.units, " units at most.");
   return step();
 }

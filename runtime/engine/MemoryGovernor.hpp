@@ -1,5 +1,6 @@
 #pragma once
 
+#include "HostMemory.hpp"
 #include "engine/MemoryLedger.hpp"
 #include "engine/ReclaimClass.hpp"
 #include "metal/MetalBackend.hpp"
@@ -19,28 +20,14 @@ namespace splash::engine {
 struct EngineConfig;
 struct EngineMemoryBreakdown;
 
-struct HostMemoryPages {
-  // Includes the speculative pages.
-  uint64_t free = 0;
-  uint64_t speculative = 0;
-  uint64_t fileBacked = 0;
-  uint64_t purgeable = 0;
-  // `compressor` counts the pages the compressor uses, `compressed` the pages stored in them.
-  uint64_t anonymous = 0;
-  uint64_t compressor = 0;
-  uint64_t compressed = 0;
-};
+using splash::HostMemory;
+using splash::HostMemoryPages;
 
-// Without swapping: `available` for requests, `spare` for the cache. Swapping frees `swappable` more.
-struct HostMemory final {
-  uint64_t available = 0;
-  uint64_t spare = 0;
-  uint64_t swappable = 0;
-};
-[[nodiscard]] HostMemory estimateHostMemory(HostMemoryPages pages,
-                                            uint64_t pageSize,
-                                            bool compression) noexcept;
-// Counts compression except under critical or unknown pressure. None if macOS does not answer.
+// The live estimate of what macOS can hand out, counting compression unless macOS reports critical
+// memory pressure (or none), so a Mac that uses its compressor as designed
+// keeps serving: the credit shrinks as the anonymous pages it counts are
+// compressed, and under critical pressure only the pages macOS can hand out
+// as they are count.
 [[nodiscard]] std::optional<HostMemory> queryHostMemory() noexcept;
 
 // For /status only; no rule may act on it. compressedBytes is the compressed part of physFootprintBytes.

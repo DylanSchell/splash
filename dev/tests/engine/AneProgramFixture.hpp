@@ -53,7 +53,7 @@ public:
       if (name != "a" && name != "b") throw std::runtime_error("the sum program has an input " + name);
       inputs.push_back(name == "a" ? a_ : b_);
     }
-    return program.bind(procedure, inputs, y_);
+    return program.bind(procedure, inputs, {&y_, 1});
   }
   // One fewer than the function reads.
   [[nodiscard]] std::vector<ane::Surface> oneInput() const { return {a_}; }

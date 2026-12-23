@@ -25,7 +25,10 @@ inline constexpr uint32_t splash_dense_attention_threads(uint32_t dimensions) {
   return dimensions > 96u ? 256u : 128u;
 }
 
-// Strides are in elements; `rows` is both the query rows and the keys.
+// The attention of `rows` rows, each over every key of the sequence or, `bounded`, over those before its own of
+// the kernel's `ends`, which start at 1 or more and never fall from one row to the next. `queries_per_key`
+// consecutive heads of queries share a head of keys and values. Strides are in elements; `rows` is both the query
+// rows and the keys.
 struct DenseAttentionParams {
   uint32_t rows;
   float scale;
@@ -37,7 +40,9 @@ struct DenseAttentionParams {
   uint32_t key_row_stride;
   uint32_t value_row_stride;
   uint32_t output_row_stride;
+  uint32_t queries_per_key;
+  uint32_t bounded;
 };
 
-static_assert(sizeof(DenseAttentionParams) == 40,
-              "dense attention parameters are 40 bytes on both sides");
+static_assert(sizeof(DenseAttentionParams) == 48,
+              "dense attention parameters are 48 bytes on both sides");

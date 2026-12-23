@@ -191,6 +191,11 @@ void Handoff::cancel(std::string reason) {
   state.changed.wait_until(lock, AwakeClock::now() + state.bound, [&] { return state.outstanding.empty(); });
 }
 
+void Handoff::abandon() {
+  std::lock_guard lock(state_->mutex);
+  for (uint32_t lane = 0; lane < kLanes; ++lane) state_->events[lane].signal(state_->values[lane]);
+}
+
 void Handoff::retire(std::string reason) {
   std::lock_guard lock(state_->mutex);
   state_->retire(std::move(reason));

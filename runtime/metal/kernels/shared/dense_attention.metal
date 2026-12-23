@@ -1,4 +1,9 @@
-// Attention of a sequence over its own keys (metal/abi/DenseAttention.h).
+// Flash attention of a sequence over its own keys (ops/DenseAttention.hpp):
+// each row every key of the sequence or those before an end of its own
+// (metal/abi/DenseAttention.h). Queries and keys hold each head's D dimensions
+// padded with zeros to DQ (splash_dense_attention_padded). A threadgroup reads
+// whole 128-key tiles up to the one that holds the last key its rows attend,
+// and masks the keys a row does not.
 
 #include "metal/abi/DenseAttention.h"
 #include "metal/kernels/common/chunk_softmax.h"
@@ -16,7 +21,8 @@ kernel void dense_attention(
     device bfloat *keys [[buffer(1)]],
     device bfloat *values [[buffer(2)]],
     device bfloat *output [[buffer(3)]],
-    constant DenseAttentionParams &params [[buffer(4)]],
+    device const uint *ends [[buffer(4)]],
+    constant DenseAttentionParams &params [[buffer(5)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
@@ -42,14 +48,17 @@ kernel void dense_attention(
     const uint head = group.y;
     const uint query_start = group.x * M;
     const uint last_row = min(query_start + M, params.rows) - 1;
-    const uint end_tile = (params.rows + N - 1) / N;
+    // The keys a row attends end at `keys_end`.
+    const uint keys_end = params.bounded ? ends[min(query_start + row, last_row)] : params.rows;
+    const uint end_tile = ((params.bounded ? ends[last_row] : params.rows) + N - 1) / N;
+    const uint key_head = head / params.queries_per_key;
     const int q_stride = int(params.query_row_stride);
     const int k_stride = int(params.key_row_stride);
     const int v_stride = int(params.value_row_stride);
     device bfloat *q = queries + ulong(head) * params.query_head_stride +
         ulong(query_start) * params.query_row_stride;
-    device bfloat *k = keys + ulong(head) * params.key_head_stride;
-    device bfloat *v = values + ulong(head) * params.value_head_stride;
+    device bfloat *k = keys + ulong(key_head) * params.key_head_stride;
+    device bfloat *v = values + ulong(key_head) * params.value_head_stride;
     device bfloat *out = output + ulong(head) * params.output_head_stride +
         ulong(query_start) * params.output_row_stride;
 
@@ -94,7 +103,8 @@ kernel void dense_attention(
         scores.store(s0);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const int limit = int(params.rows) - int(tile * N);
+        // Keys at or past `limit` are masked.
+        const int limit = int(keys_end) - int(tile * N);
         float logits[Runs * 4];
         float tile_max = -INFINITY;
         for (ushort r = 0; r < Runs; ++r) {
@@ -110,7 +120,7 @@ kernel void dense_attention(
         tile_max = max(tile_max, simd_shuffle_xor(tile_max, 2));
         if (LanesPerRow == 8)
             tile_max = max(tile_max, simd_shuffle_xor(tile_max, 4));
-        // Key 0 of every tile lies below `limit`, so each row's maximum is finite from the first tile on.
+        // Key 0 of the first tile lies below every row's `limit`, so each row's maximum is finite from the first tile on.
         const float next_max = max(running_max, tile_max);
         const float scale = fast::exp(running_max - next_max);
         float tile_sum = 0.0f;
@@ -327,15 +337,16 @@ kernel void dense_attention_lanes(
 #define DENSE_ATTENTION_KERNEL(dimensions)                                    \
 template [[host_name("dense_attention_" #dimensions)]] kernel void            \
 dense_attention<dimensions>(device bfloat *, device bfloat *, device bfloat *, \
-                            device bfloat *, constant DenseAttentionParams &, \
-                            uint2, uint);                                     \
+                            device bfloat *, device const uint *,             \
+                            constant DenseAttentionParams &, uint2, uint);    \
 template [[host_name("dense_attention_lanes_" #dimensions)]] kernel void      \
 dense_attention_lanes<dimensions>(device bfloat *, device bfloat *,           \
                                   device bfloat *, device bfloat *,           \
                                   constant DenseAttentionParams &, uint2,     \
                                   ushort, ushort);
 
-// The vision towers of Qwen3.5 (72), Inkling 2 (64), Muse Glimmer 1.5 (96) and Pixtral (128).
+// Qwen3.5's vision tower's heads of 72, Inkling 2's of 64, Muse Glimmer 1.5's of 96, Pixtral's of 128, and
+// a diffusion block's of 128 (diffusion/Block.hpp).
 DENSE_ATTENTION_KERNEL(72)
 DENSE_ATTENTION_KERNEL(64)
 DENSE_ATTENTION_KERNEL(96)

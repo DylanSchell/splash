@@ -40,8 +40,15 @@ struct DeviceCapabilities {
                : appleGpuFamily == 10 ? GpuClass::Apple10
                                       : GpuClass::Apple9;
     }
-    // Bytes a second of a class. An unlisted core count scales the nearest one below it, capped at the nearest
-    // one above; 0 without a core count.
+    // Whether the GPU has matrix units, which multiply int8 faster than bf16: others do not.
+    [[nodiscard]] constexpr bool hasMatrixUnits() const noexcept { return gpuClass() != GpuClass::Apple9; }
+    // A class's memory rate: what five starts of its Mac read on a GPU held alone, at the nearest 1.05^n (the
+    // higher of the M5 Max's two): a 10-core M4 109.6 GB/s, a 12-core M6 161.9, a 16- and a 20-core M5 Pro 290.7,
+    // a 32-core M5 Max 450.9. A core count its family does not list reads at the rate a core of the count listed
+    // nearest below it (the family's least, below them all) times its cores, but no faster than the count listed
+    // nearest above it: a GPU's DRAM grows with its dies and their cores, and a part of fewer cores keeps its
+    // die's (the 16-core M5 Pro reads the 20-core's rate). A 64-core M5 Ultra so reads 901.9 GB/s, twice the
+    // 32-core M5 Max. A device that reports no core count has none (0).
     [[nodiscard]] static constexpr uint64_t classMemoryBytesPerSecond(GpuClass gpu, uint32_t gpuCores) noexcept {
         struct Class {
             GpuClass gpu;
