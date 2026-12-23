@@ -316,7 +316,7 @@ struct DrawerTests {
             .write(to: slow, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slow.path)
         func state() -> AppState {
-            AppState(runtime: Runtime(root: fake.root), folders: .init(logs: fake.root, chats: fake.chats), keychain: MemoryKeychain(),
+            AppState(runtime: Runtime(root: fake.root), folders: .init(logs: fake.root, chats: fake.chats), keychain: Keychain.forTests(),
                      defaults: .kept(in: fake.root), shell: { Shell(path: slow.path, arguments: [], name: "slow") })
         }
         let patient = state()
