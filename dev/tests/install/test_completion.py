@@ -352,7 +352,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 ["splash", ""],
-                ["serve", "generate", "comfyui"]
+                ["serve", "generate", "create", "comfyui"]
                 + ["claude", "codex", "opencode", "hermes", "pi"],
             ),
             (["splash", "cod"], ["codex"]),
@@ -432,6 +432,7 @@ class CompletionTests(unittest.TestCase):
                         expected,
                     )
             for agent in (
+                "create",
                 "comfyui",
                 "claude",
                 "codex",
@@ -732,7 +733,7 @@ class CompletionTests(unittest.TestCase):
             (
                 "splash ",
                 sorted(
-                    ("serve", "generate", "comfyui")
+                    ("serve", "generate", "create", "comfyui")
                     + ("claude", "codex", "opencode", "hermes", "pi")
                 ),
             ),

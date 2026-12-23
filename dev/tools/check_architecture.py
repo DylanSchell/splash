@@ -424,9 +424,9 @@ def check_server_dependencies() -> list[str]:
     for path in sorted((ROOT / "server").rglob("*.py")):
         # A module of a subpackage is held to its subpackage's rule.
         layer = path.relative_to(ROOT / "server").with_suffix("").parts[0]
-        if layer == "server":
+        if layer in ("server", "create"):
             continue
-        blocked = {"server", *forbidden.get(layer, ())}
+        blocked = {"server", "create", *forbidden.get(layer, ())}
         package = ".".join(path.relative_to(ROOT).parent.parts)
         modules = imported_modules(ast.parse(path.read_text()), package)
         if layer == "dialects" and path.name != "__init__.py":
