@@ -1,5 +1,6 @@
 """Model repositories, GGUF headers, selections and a stand-in of the Hub."""
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -468,6 +469,7 @@ class FakeHub:
             ("huggingface_hub.HfFileSystem", lambda: self),
             ("huggingface_hub.try_to_load_from_cache", self.try_to_load_from_cache),
             ("install.hub.PIN_OWNERS", pin_owners(cache)),
+            ("install.hub._awake", contextlib.nullcontext),
         ):
             patch = mock.patch(name, replacement)
             patch.start()

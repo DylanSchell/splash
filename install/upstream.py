@@ -1002,6 +1002,7 @@ def prepare(selection):
             installed = assembly.verify(selection.link)
         except (models.ModelError, OSError) as error:
             print(f"Reinstalling {selection.model}: {error}", flush=True)
+            assembly.remove_damaged(selection.link)
     installed_commit = installed and installed["sources"]["target"]["revision"]
     target = hub.Repository.resolve(
         selection.repo_id,
@@ -1041,6 +1042,7 @@ def _cached_holding(selection, target):
                 commit,
                 unreachable_reason=target.unreachable_reason,
                 unreachable_kind=target.unreachable_kind,
+                unreachable_details=target.unreachable_details,
             )
         )
         with (
@@ -1076,16 +1078,47 @@ def _cached_holding(selection, target):
         f"holds :{selection.variant} whole (looked at "
         f"{', '.join(commit[:12] for commit in commits)})",
         kind=target.unreachable_kind,
+        details=target.unreachable_details,
     )
 
 
-def remove(selection):
-    """Remove selection's installation, unless a server holds it, and what nothing else
-    uses, and return the bytes freed in the Hub cache."""
+def component_link(root, base):
+    """One replaceable component selection per installation, hidden from
+    model listings. Its serving process receives the immutable assembly
+    path, never this mutable link."""
+    return root / ".selections" / ("components-" + hub.pin_owner(base))
+
+
+def _unlink(link):
+    """Drop a selection and its pins, keeping any held assembly pinned."""
+    record = assembly.recorded(link)
+    pins = assembly.pins(record) if record else ()
+    refs = [ref for path, _ in pins for ref in hub.pins_of(path, link)]
+    if pins and assembly.is_held(link.resolve()):
+        for path, repo in pins:
+            hub.pin(path, repo, link.resolve())
+    link.unlink()
+    for ref in refs:
+        with models.freeing():
+            hub.unpin(ref)
+
+
+def remove(selection, *parts):
+    """Remove selection's installation, and what of its sources nothing else
+    uses, and return the bytes freed in the Hub cache: its selection link,
+    then its pins, and its assembly, which nothing links or holds any more,
+    with the files of its Hub snapshots no remaining installation links
+    (assembly.collect_garbage). The model alone takes every selection of it
+    (_selections_of). An installation a server or a generation holds is
+    refused: that is stopped first. The selections parts go with it, or where
+    one is refused, none. Once a link is gone the model is removed, and what
+    follows only frees space: a failure is a warning, and the rest goes on."""
     root = selection.models_root
     assembly.relink(root)
     with models.installation_lock(root):
-        links = removable(selection)
+        links = []
+        for chosen in (*parts, selection):
+            links += removable(chosen)
         # The assemblies they name, which go as a deletion asks.
         removed = {assembly.selected(link) for link in links}
         for link in links:
@@ -1406,6 +1439,7 @@ def _tokenizer(release, repo, installed, selection):
                 installation=selection.link,
                 unreachable=repo.unreachable_reason,
                 unreachable_kind=repo.unreachable_kind,
+                unreachable_details=repo.unreachable_details,
             ),
         )
 
@@ -1507,7 +1541,7 @@ def bring_records_current(models_root, first=None):
     for link in models.selection_links(models_root):
         with suppress(models.ModelError, OSError):
             installed = assembly.verify(link)
-            if _lacks_options(installed):
+            if assembly.language_model(installed) and _lacks_options(installed):
                 stale.append((link, installed))
     stale.sort(key=lambda found: found[1]["model"] != first)
 
@@ -1565,16 +1599,17 @@ def publish(
                 raise models.ModelError(
                     "the installed model changed during preparation; retry"
                 )
-        if record["target_format"] == "gguf":
+        if record.get("target_format") == "gguf":
             record["metadata"], derived = assembly.derived_metadata(
                 models_root, files, records
             )
             files = files | derived
             records |= _file_records(previous, derived.values())
-        record["quantizable_weights"] = _weights_auto_changes(
-            record["target_format"], files
-        )
-        record["reasoning"] = _reasoning(record["family"], files)
+        if assembly.language_model(record):
+            record["quantizable_weights"] = _weights_auto_changes(
+                record["target_format"], files
+            )
+            record["reasoning"] = _reasoning(record["family"], files)
         record["files"] = {name: records[path] for name, path in sorted(files.items())}
         # Pinned before it is published. A server that holds the replaced assembly keeps
         # that one's snapshots pinned in its own name until it goes.
@@ -1590,7 +1625,10 @@ def publish(
         models.link_selection(link, published)
         if pins:
             hub.record_owner(link)
-        # Published: what follows only frees space, so its failures are warnings.
+        # Published: what follows only frees space; its failures are
+        # warnings. The assembly replaced goes once nothing holds it, with
+        # the files of its snapshots the new one does not link, where nothing
+        # says another tool shares them.
         hub.retire_other_pins(
             pins,
             [ref for snapshot, _ in replaced for ref in hub.pins_of(snapshot, link)],
@@ -1672,6 +1710,7 @@ def _resolve_draft(family, selection, installed, target):
             if asked
             else target.unreachable_reason or "the Hub did not list the target",
             unreachable_kind=target.unreachable_kind,
+            unreachable_details=target.unreachable_details,
         )
 
     if not (recorded or selection.draft_model or selection.draft_revision):

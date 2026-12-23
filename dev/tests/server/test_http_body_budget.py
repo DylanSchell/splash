@@ -524,7 +524,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
                         ),
                         self.assertRaises(TimeoutError),
                     ):
-                        handler._read_json_body(request_seconds)
+                        handler._read_body(request_seconds)
                     self.assertAlmostEqual(now, expected)
                 finally:
                     handler._body_reservation.release()

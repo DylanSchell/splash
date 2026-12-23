@@ -290,6 +290,8 @@ def installations():
             broken.append(f"{root.parent.name} ({error})")
             continue
         family = assembly.family(root.parent)
+        if family is None:
+            continue  # A model of `splash generate`, which has no chat template.
         served.append(
             Served(
                 f"installed {record['model']}",

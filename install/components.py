@@ -222,6 +222,7 @@ def _resolve(name, kind, prefix):
         raise models.ModelError(
             f"could not reach the Hub ({repo.unreachable_reason}): {problem}",
             kind=repo.unreachable_kind,
+            details=repo.unreachable_details,
         ) from problem
 
     def repair(names):
@@ -252,6 +253,7 @@ def _resolve(name, kind, prefix):
         raise models.ModelError(
             f"could not reach the Hub ({repo.unreachable_reason}): {error}",
             kind=repo.unreachable_kind,
+            details=repo.unreachable_details,
         ) from error
 
 

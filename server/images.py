@@ -1,6 +1,7 @@
 """Decodes images into patch-aligned uint8 RGB, as each family's tower takes them."""
 
 import base64
+import contextlib
 import hashlib
 import io
 import itertools
@@ -262,19 +263,86 @@ def _on_white(decoded):
     return image
 
 
+def _eight_bit(decoded):
+    """A decoded image, one of 16-bit grey scaled to 8 bits: converted to RGB
+    as it is, all of it above 255 would be white. The one grey that a PNG may
+    make transparent is told by its 16 bits, as others scale to the same 8."""
+    if decoded.mode != "I;16":
+        return decoded
+    import numpy as np
+    from PIL import Image
+
+    grey = decoded.point(lambda value: value / 257 + 0.5).convert("L")
+    if (clear := grey.info.pop("transparency", None)) is not None:
+        grey.putalpha(Image.fromarray(np.asarray(decoded) != clear))
+    return grey
+
+
+def _in_color(decoded):
+    """A decoded image as RGB, or as RGBA if it may be transparent."""
+    decoded = _eight_bit(decoded)
+    return decoded.convert("RGBA" if decoded.has_transparency_data else "RGB")
+
+
+def _in_srgb(image, profile):
+    """An RGB or RGBA image in sRGB, from the colours its ICC profile gives its
+    values, as a phone's photo has them in Display P3. A profile that is damaged
+    or not of RGB, as a grey picture's, leaves it as it is."""
+    from PIL import ImageCms
+
+    srgb = ImageCms.createProfile("sRGB")
+    with contextlib.suppress(ImageCms.PyCMSError):
+        return ImageCms.profileToProfile(image, io.BytesIO(profile), srgb)
+    return image
+
+
+def over_white(image):
+    """An RGB or RGBA image as RGB, a transparent one over white, as Qwen's
+    preprocessing has it: transparent pixels usually store black, which hides
+    dark content."""
+    from PIL import Image
+
+    if image.mode == "RGB":
+        return image
+    opaque = Image.new("RGB", image.size, (255, 255, 255))
+    opaque.paste(image, mask=image)
+    return opaque
+
+
 def prepare(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
     """Decode, convert to RGB, resize into the grid, and digest the pixels."""
     from PIL import Image
 
     size = partial(smart_resize, max_pixels=max_pixels)
     with _decoding(payload, size) as (decoded, height, width, _):
-        image = _on_white(decoded)
+        image = over_white(_in_color(decoded))
         if (image.height, image.width) != (height, width):
             image = image.resize((width, height), Image.Resampling.BICUBIC)
         pixels = image.tobytes()
     grid_height, grid_width = height // PATCH, width // PATCH
     digest_lo, digest_hi = digest(grid_height, grid_width, pixels)
     return PreparedImage(grid_height, grid_width, pixels, digest_lo, digest_hi)
+
+
+def upright(payload: bytes, side: int):
+    """An image upright in sRGB, as RGB, or as RGBA if it may be transparent, at
+    its own size, or, of a JPEG past MAX_SOURCE_PIXELS, at a reduced one that
+    leaves each side at least `side` or half its own."""
+    try:
+        # A JPEG's half is always within the limit.
+        decoded, _ = _open(
+            payload,
+            lambda height, width: (min(side, height // 2), min(side, width // 2)),
+        )
+        with decoded:
+            _upright(decoded)
+            image = _in_color(decoded)
+            profile = decoded.info.get("icc_profile")
+            return _in_srgb(image, profile) if profile else image
+    except ImageError:
+        raise
+    except Exception as error:
+        raise ImageError(UNPROCESSABLE) from error
 
 
 def inkling_size(height: int, width: int, max_pixels: int) -> tuple[int, int]:
@@ -413,7 +481,7 @@ def prepare_muse(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedImage:
 
     with _decoding(payload, size) as (decoded, _, _, turned):
         height, width = muse_size(*(reversed(stored) if turned else stored), max_pixels)
-        image = decoded.convert("RGB")
+        image = _eight_bit(decoded).convert("RGB")
         if (image.height, image.width) != (height, width):
             image = image.resize((width, height), Image.Resampling.LANCZOS)
         pixels = image.tobytes()

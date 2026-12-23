@@ -7,7 +7,6 @@ import itertools
 import math
 import os
 import selectors
-import signal
 import subprocess
 import threading
 import time
@@ -1358,16 +1357,12 @@ class MultiplexedRuntime:
 
     @classmethod
     def _output_end(cls, process: ProcessLike) -> str:
-        """How the engine exited, or only that its output ended if it still runs."""
+        """Why an engine's output ended: how the engine exited, or only that
+        it ended for one still running _EXIT_STATUS_WAIT_SECONDS on."""
         deadline = time.monotonic() + _EXIT_STATUS_WAIT_SECONDS
         if not cls._wait_exit(process, deadline):
             return "native protocol reached EOF"
-        status = process.poll()
-        if status >= 0:
-            return f"the engine exited with status {status}"
-        if status == -signal.SIGKILL:
-            return "the engine was killed by SIGKILL, likely because memory ran out"
-        return f"the engine crashed with {signal.Signals(-status).name}"
+        return supervision.exit_reason(process.poll())
 
     def _issue_error(self, issue: wire.ProtocolIssue) -> EngineRuntimeError:
         if issue.failure_class is wire.FailureClass.ENGINE_UNHEALTHY:
