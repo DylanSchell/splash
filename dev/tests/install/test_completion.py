@@ -349,7 +349,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 ["splash", ""],
-                "serve generate comfyui list remove claude codex opencode hermes pi".split(),
+                "serve generate create comfyui list remove claude codex opencode hermes pi".split(),
             ),
             (["splash", "cod"], ["codex"]),
             (
@@ -432,6 +432,7 @@ class CompletionTests(unittest.TestCase):
                         expected,
                     )
             for agent in (
+                "create",
                 "comfyui",
                 "claude",
                 "codex",
@@ -733,7 +734,7 @@ class CompletionTests(unittest.TestCase):
         cases = (
             (
                 "splash ",
-                sorted("serve generate comfyui list remove claude codex opencode hermes pi".split()),
+                sorted("serve generate create comfyui list remove claude codex opencode hermes pi".split()),
             ),
             ("splash cod", ["codex"]),
             ("splash serve --model ", models),
