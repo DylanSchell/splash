@@ -77,7 +77,16 @@ ENGINE_MODEL_BOUNDARY = frozenset(
 # one) and the layers they may include. The most specific member holds a source.
 LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     ("frontend", ("server/", "splash", "install/", "app/"), ()),
-    ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "shared")),
+    (
+        "startup",
+        ("runtime/main.mm",),
+        ("engine assembly", "engine", "diffusion", "shared"),
+    ),
+    (
+        "diffusion",
+        ("runtime/diffusion/",),
+        ("model interface", "model", "ops", "ane", "metal", "kernels", "shared"),
+    ),
     (
         "engine assembly",
         ENGINE_ASSEMBLY,

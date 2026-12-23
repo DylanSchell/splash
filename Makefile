@@ -42,20 +42,24 @@ BUILD := build
 TARGET := $(BUILD)/splash
 METAL_BUILD := $(BUILD)/metal
 # Production kernels are grouped by execution phase under
-# runtime/metal/kernels/{prefill,decode,shared}; every .metal file there is
+# runtime/metal/kernels/{prefill,decode,shared}, those of image and video
+# generation under kernels/diffusion; every .metal file there is
 # compiled into the metallib. Templates both phases instantiate live in
-# kernels/common/, the host/shader contract in runtime/metal/abi/;
+# kernels/common/, the diffusion kernels' own beside them, and the
+# host/shader contract in runtime/metal/abi/;
 # kernels/host_step.metal builds into a library of its own (HOST_STEP_LIB).
 PRODUCTION_KERNEL_SOURCES := $(sort $(wildcard \
 	runtime/metal/kernels/prefill/*.metal \
 	runtime/metal/kernels/decode/*.metal \
-	runtime/metal/kernels/shared/*.metal))
+	runtime/metal/kernels/shared/*.metal \
+	runtime/metal/kernels/diffusion/*.metal))
 PRODUCTION_KERNEL_NAMES := \
 	$(patsubst runtime/metal/kernels/%.metal,%,$(PRODUCTION_KERNEL_SOURCES))
 PRODUCTION_AIRS := $(addprefix $(METAL_BUILD)/, \
 	$(addsuffix .air,$(PRODUCTION_KERNEL_NAMES)))
 KERNEL_HEADERS := $(sort $(wildcard runtime/metal/abi/*.h \
 	runtime/metal/kernels/common/*.h))
+DIFFUSION_KERNEL_HEADERS := $(sort $(wildcard runtime/metal/kernels/diffusion/*.h))
 # macOS 26.4 is the tested floor: the engine refuses older systems at
 # startup, and every binary and metallib records it. The MPP kernels need
 # macOS 26.2 or newer, and MPP chooses its code path by this target.
@@ -189,6 +193,8 @@ preflight: model-selection
 $(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS)
 	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
 
+$(filter $(METAL_BUILD)/diffusion/%,$(PRODUCTION_AIRS)): $(DIFFUSION_KERNEL_HEADERS)
+
 # A new file each time: a running server has the old one mapped.
 $(LIB): $(PRODUCTION_AIRS)
 	$(RM) $@
@@ -203,7 +209,8 @@ ENGINE_BUILD := $(BUILD)/engine
 ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
 ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
 	-framework IOSurface -framework AVFoundation -framework AudioToolbox -framework CoreMedia \
-	-framework CoreVideo
+	-framework CoreVideo -framework VideoToolbox -framework Accelerate \
+	-framework CoreGraphics -framework ImageIO
 ENGINE_DEPFLAGS := -MMD -MP
 # Configuration belongs to each successful output, not to a shared timestamp:
 # macOS make can treat a new stamp and an old binary in the same second as equal.
@@ -275,6 +282,53 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/StateCodec.cpp \
 	runtime/ops/Vision.cpp \
 	runtime/metal/DeviceCapabilities.cpp \
+	runtime/diffusion/Adapter.cpp \
+	runtime/diffusion/AffineMap.cpp \
+	runtime/diffusion/AneBlock.cpp \
+	runtime/diffusion/AneProgram.cpp \
+	runtime/diffusion/AneShare.cpp \
+	runtime/diffusion/Attention.cpp \
+	runtime/diffusion/AudioConvolution.cpp \
+	runtime/diffusion/AudioDecoder.cpp \
+	runtime/diffusion/AudioEncoder.cpp \
+	runtime/diffusion/Autoencoder.cpp \
+	runtime/diffusion/Block.cpp \
+	runtime/diffusion/BlockStack.cpp \
+	runtime/diffusion/Checkpoint.cpp \
+	runtime/diffusion/ControlNet.cpp \
+	runtime/diffusion/Convolution.cpp \
+	runtime/diffusion/Denoiser.cpp \
+	runtime/diffusion/FluxCodec.cpp \
+	runtime/diffusion/Generator.cpp \
+	runtime/diffusion/IdeogramDenoiser.cpp \
+	runtime/diffusion/IdeogramSequence.cpp \
+	runtime/diffusion/ImageAttention.cpp \
+	runtime/diffusion/Latent.cpp \
+	runtime/diffusion/LevelModulation.cpp \
+	runtime/diffusion/MiniMaxDenoiser.cpp \
+	runtime/diffusion/MiniMaxSequence.cpp \
+	runtime/diffusion/Noise.cpp \
+	runtime/diffusion/Operators.cpp \
+	runtime/diffusion/PixelDecoder.cpp \
+	runtime/diffusion/PixelEncoder.cpp \
+	runtime/diffusion/PixelTransformer.cpp \
+	runtime/diffusion/Preview.cpp \
+	runtime/diffusion/QwenImageDenoiser.cpp \
+	runtime/diffusion/QwenImageSequence.cpp \
+	runtime/diffusion/RgbaCodec.cpp \
+	runtime/diffusion/Rotary.cpp \
+	runtime/diffusion/Sampling.cpp \
+	runtime/diffusion/Snapback.cpp \
+	runtime/diffusion/SparseAttention.cpp \
+	runtime/diffusion/StoredWeights.cpp \
+	runtime/diffusion/TextEncoder.cpp \
+	runtime/diffusion/TextRefiner.cpp \
+	runtime/diffusion/TiledDecoder.cpp \
+	runtime/diffusion/TiledEncoder.cpp \
+	runtime/diffusion/Tiling.cpp \
+	runtime/diffusion/WindowedDecoder.cpp \
+	runtime/diffusion/ZImageDenoiser.cpp \
+	runtime/diffusion/ZImageSequence.cpp \
 	runtime/engine/MemoryPlan.cpp \
 	runtime/engine/StreamedMemoryPlan.cpp \
 	runtime/engine/AneFfnStartup.cpp \
@@ -362,6 +416,13 @@ ENGINE_MM_SOURCES := \
 	runtime/engine/ThermalState.mm \
 	runtime/engine/RuntimeResources.mm \
 	runtime/engine/Bootstrap.mm \
+	runtime/diffusion/AttentionChoice.mm \
+	runtime/diffusion/Command.mm \
+	runtime/diffusion/Json.mm \
+	runtime/diffusion/MediaWriter.mm \
+	runtime/diffusion/Steps.mm \
+	runtime/diffusion/StepsDenoiser.mm \
+	runtime/diffusion/StepsPipe.mm \
 	runtime/MediaReader.mm \
 	runtime/metal/MetalBackend.mm
 ENGINE_OBJECTS := \
@@ -420,7 +481,7 @@ clean:
 # Removing a wildcard input removes its timestamp dependency too. Record the
 # input names with the affected Metal outputs: header changes recompile AIRs,
 # while source-set changes only relink the production metallib.
-PRODUCTION_AIR_CONFIG := $(call digest,$(METAL_CONFIG_DIGEST)|$(KERNEL_HEADERS))
+PRODUCTION_AIR_CONFIG := $(call digest,$(METAL_CONFIG_DIGEST)|$(sort $(KERNEL_HEADERS) $(DIFFUSION_KERNEL_HEADERS)))
 PRODUCTION_LIB_CONFIG := $(call digest,$(PRODUCTION_AIR_CONFIG)|$(PRODUCTION_KERNEL_SOURCES))
 TEST_KERNEL_CONFIG := $(call digest,$(TEST_CONFIG_DIGEST)|$(PRODUCTION_LIB_CONFIG)|$(TEST_AIRS))
 # The dev include defines the output sets of the tests and tools.

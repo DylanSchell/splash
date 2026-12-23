@@ -15,9 +15,15 @@ CPU_TESTS := vision-preparation attention-sweep backend-benchmark decode-profile
 	expert-chunk-layout expert-routing verify-budget lookup-proposals thinking legacy-weight-cache \
 	media-reader safetensors-checkpoint model-configuration family-values weight-source gguf-file gguf-reference \
 	gguf-planner linear-plan operator-workspace ane-ffn-startup execution-plans kernel-selection \
-	model-execution-plans draft-vocabulary command-limits kv-page-cache draft-context-plan weight-residency \
+	model-execution-plans draft-vocabulary command-limits diffusion-sequence diffusion-sound kv-page-cache \
+	draft-context-plan weight-residency \
 	runtime-bootstrap native-arguments runtime-metrics memory-governor q8-paged-kv $(CONTROL_PLANE_TESTS) \
 	cache-property engine-sim
+# Image and video generation (runtime/diffusion): the denoiser's sums on the CPU, as are its sound and previews, and
+# the parts that run on the GPU, a test each. Some run beside the Neural Engine too (ane), without Metal's validation,
+# which keeps the Neural Engine out.
+DIFFUSION_TESTS := attention block codecs denoiser ideogram media packed pixels qwen sparse text weights zimage
+DIFFUSION_ANE_TESTS := block denoiser ideogram qwen zimage
 # Every hash the weight tests compare against, and how to update them.
 WEIGHT_GOLDENS := dev/tests/fixtures/weight-goldens/goldens.json
 MLX_QUANTIZATION_FIXTURE := dev/tests/fixtures/mlx-quantization/fixture.json
@@ -120,6 +126,24 @@ $(METAL_TEST_ENV) $T/muse-glimmer-image-rows $(LIB)
 $(METAL_TEST_ENV) $T/metal-backend $T/metal-backend.metallib
 $(METAL_TEST_ENV) $T/handoff $T/metal-backend.metallib
 $T/pressure-serving $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-attention $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-block $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-codecs $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-denoiser $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-ideogram $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-media $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-packed $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-pixels $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-qwen $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-sparse $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-text $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-weights $(LIB)
+$(METAL_TEST_ENV) $T/diffusion-zimage $(LIB)
+$T/diffusion-block $(LIB) ane
+$T/diffusion-denoiser $(LIB) ane
+$T/diffusion-ideogram $(LIB) ane
+$T/diffusion-qwen $(LIB) ane
+$T/diffusion-zimage $(LIB) ane
 endef
 # make 3.81 splits words at blanks alone, not at newlines.
 define newline
@@ -212,6 +236,8 @@ $T/kernel-selection: dev/tests/engine/kernel_selection_test.cc $(ENGINE_INSTRUME
 $T/model-execution-plans: dev/tests/engine/model_execution_plan_test.cpp
 $T/draft-vocabulary: dev/tests/engine/draft_vocabulary_test.cpp
 $T/command-limits: dev/tests/engine/command_limits_test.cpp
+$T/diffusion-sequence: dev/tests/engine/diffusion_sequence_test.cpp
+$T/diffusion-sound: dev/tests/engine/diffusion_sound_test.mm
 $T/model-configuration: dev/tests/engine/model_configuration_test.mm
 $T/gguf-reference: dev/tests/engine/gguf_reference_test.mm
 $T/gguf-planner: dev/tests/engine/gguf_planner_test.mm
@@ -287,6 +313,10 @@ $T/target-sampling-16: ENGINE_TEST_CXXFLAGS += -DTARGET_SAMPLING_LANE_ROWS=16
 $T/vision-metal: dev/tests/engine/vision_metal_test.cpp $(LIB)
 $T/dense-attention: dev/tests/engine/dense_attention_metal_test.mm $(LIB)
 $T/dense-linear: dev/tests/engine/dense_linear_metal_test.mm $(LIB)
+# Diffusion's tests, each dev/tests/engine/diffusion_<name>_test.mm, over $(LIB); the names that run on the Neural
+# Engine too link its instrumented Program.
+$(addprefix $T/diffusion-,$(DIFFUSION_TESTS)): $T/diffusion-%: dev/tests/engine/diffusion_%_test.mm $(LIB)
+$(addprefix $T/diffusion-,$(DIFFUSION_ANE_TESTS)): $(ENGINE_INSTRUMENTED_ANE_OBJECT)
 $T/inkling-vision-metal: dev/tests/engine/inkling_vision_metal_test.mm $(LIB)
 $T/muse-glimmer-vision-metal: dev/tests/engine/muse_glimmer_vision_metal_test.mm $(LIB)
 $T/metal-backend: dev/tests/engine/metal_backend_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT)
