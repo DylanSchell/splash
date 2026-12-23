@@ -118,6 +118,9 @@ make install release-check MODEL=mlx-community/Qwen3.6-35B-A3B-4bit REVISION=<co
 make install release-check MODEL=unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M REVISION=<commit> BASELINE=...
 make install test-pressure-real MODEL=unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_M REVISION=<commit> PRESSURE_ARGS="--max-memory 18G"
 make install verify-models MODEL=mlx-community/Qwen3.6-35B-A3B-4bit
+make test-generate-real
+make test-comfyui-real COMFYUI=FOLDER           # an installed ComfyUI; then the same with this engine:
+LISTENING_TO=$PWD/build/splash FOLDER/.venv/bin/python dev/tests/comfyui/survey.py FOLDER
 make test-agent-real MODEL=mlx-community/Qwen3.6-35B-A3B-4bit REVISION=<commit> AGENT_SCENARIO=smoke AGENT_CLIENTS=...
 ```
 
@@ -135,6 +138,15 @@ private draft, set `DRAFT_MODEL` to a local copy. Per model, `release-check` run
   and once more with `--cached-states exact` for `EXACT_STATES_MODEL`
   (Qwen3.8-27B MLX 4-bit);
 - `test-performance-real` against `BASELINE` in ABBA order.
+
+Look at two versions that the documents name, too:
+
+- the oldest ComfyUI that the nodes take, 0.49.0 (`OLDEST` in `install/comfyui.py`), in
+  [the guide](generate.md#comfyui) and in `comfyui/comfyui-splash/README.md`: whether the
+  checks above still run in it, and in the newest, where a test names what the plugin does
+  not know of ComfyUI's models;
+- the Splash that the same README asks for, "later than 1.9.1": put the number of the first
+  release with `splash steps` in its place.
 
 The comparison passes when
 

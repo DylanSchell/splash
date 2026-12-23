@@ -24,6 +24,8 @@ empty; Messages requires it.
 | `GET /v1/models`, `/v1/models/{id}` | The served model and its aliases: the context limit, the input it takes (`input_modalities`), what a request may carry (`limits`: `request_bytes`, `images`, `image_bytes`, `image_source_pixels`, `image_jpeg_source_pixels`, `image_aspect`, `pdf_bytes`, `pdf_pages`) and what [reasoning efforts](server.md#default-reasoning-effort) do |
 | `POST /tokenize`, `/apply-template` | A text's tokens, or a conversation's rendered prompt, without inference |
 | `POST /v1/judgments`, `/v1/systemone` | Scores over fixed answers ([judgment contracts](#judgment-contracts)) |
+| `POST /v1/images/generations`, `/v1/images/edits` | OpenAI Images, with `--generation` ([images and videos](#images-and-videos)) |
+| `GET`, `POST /v1/videos`, `GET`, `DELETE /v1/videos/{id}`, `GET /v1/videos/{id}/content` | OpenAI Videos, with `--generation` ([images and videos](#images-and-videos)) |
 | `POST /v1/memory/release` | Frees the model's memory now, as `--idle-release` does; the next request loads it again. No body, or `{}`. Answers `200` with `{"released": true, "weights": …}`; `409 engine_busy` while a request runs or the weights load; `503 engine_busy` when the engine does not answer within 5 s; `503 engine_recovering` or `server_shutdown`; `500 engine_failed` once the engine has stopped for good |
 | `POST /v1/gpu-share` | Sets `--gpu-share` while the server runs. The body is `{"percent": P}`, 50 to 100. Answers `200` with `{"gpu_share": …}`; `202` when the engine takes it only after a long command; `400` for another body, `401` without the key, `415` for a body not sent as JSON; `503 engine_busy`, `engine_recovering`, `server_shutdown` or `runtime_unavailable` |
 | `GET /status`, `/metrics` | JSON status and Prometheus metrics ([status](#status-readiness-and-metrics)) |
@@ -800,14 +802,16 @@ has refilled. The codes a client may act on:
 | Status | `code` | Meaning |
 | --- | --- | --- |
 | 400 | `invalid_request_error` | A malformed request, or a field Splash cannot honor; the message names it. |
-| 400 | `limit_exceeded` | The new [images and videos](#images-and-pdfs) need more memory than one request may take. Send fewer or smaller ones. |
+| 400 | `limit_exceeded` | The [images and videos](#images-and-pdfs) past the restored prefix need more RGB than the engine stages: 256 MiB, and one video at its format's most beside it for a model that takes video. Send fewer or smaller images or videos. |
 | 400 | `context_length_exceeded` | The prompt exceeds the context, or does not fit in this server's memory or SSD cache even alone. The message gives both counts (`prompt exceeds the context window: N tokens > M maximum input tokens`, in Messages `prompt is too long: …`) and what helps: a shorter conversation, a larger `--max-memory` or `--max-cache-disk`, free disk space, or for images a smaller image or `--max-image-pixels`. Agents compact on it. The log keeps the engine's own code (`capacity_exhausted`, `kv_disk_quota`). |
 | 400 | `request_quarantined` | The engine failed twice in a row while it ran this request. It is refused for an hour, or until the server restarts ([engine restarts](server.md#engine-restarts-and-sleep)). |
+| 400 | `generation_failed` | An [image or video](#images-and-videos) could not be made of what was asked, and the message says why; 500 where the engine ended without an answer, and a retry may succeed. |
 | 401 | `authentication_error` | The API key is missing or wrong. |
 | 403 | `forbidden` | A Host or Origin the server does not serve; the message names the flag that admits it. |
 | 404 | `model_not_found` | `model` is neither the served ID nor an alias. |
 | 404 | `previous_response_not_found` | The stored response is gone; send the full history. |
 | 408 | `request_timeout` | The upload stalled or ran past its time. |
+| 409 | `video_not_ready` | The [video](#images-and-videos) is not made yet, or failed. |
 | 413 | `request_too_large` | The body exceeds `--max-request-size`. |
 | 415 | `invalid_request_error` | The body is not `application/json`, or is compressed. |
 | 500 | `engine_failed` | The engine failed for good; the server exits with status 69 ([engine restarts](server.md#engine-restarts-and-sleep)). |

@@ -27,6 +27,7 @@ after an update takes a couple of minutes, as macOS compiles the GPU's programs.
 
 Public repositories need no login. A private or gated one needs `HF_TOKEN` or
 `hf auth login`, and a gated one its terms accepted on its Hub page.
+An `HF_ENDPOINT` on another computer gets no token unless it is `https`.
 
 Downloads come over Xet, Hugging Face's storage. One that fails, or stays under
 50 KB/s for a minute before 256 MB of a file have come, starts again over HTTPS
@@ -137,7 +138,9 @@ Bash, `install/completions/_splash` for Zsh after `compinit`, or
 `install/completions/splash.fish` for fish.
 
 Completion suggests commands, installed and suggested models
-(`install/suggested-models.tsv`) and local paths, without network access.
+(`install/suggested-models.tsv`) and, for [`splash generate`](generate.md) the
+models it runs, and the local paths of the options that take one, without
+network access.
 
 ## Server configuration
 
@@ -182,6 +185,8 @@ Completion suggests commands, installed and suggested models
 | `--cache-dir` | `~/Library/Caches/Splash/prefix-cache` | The persistent cache's folder; needs `--persistent-cache`. |
 | `--served-model-name` | None | Another model name the API accepts; repeatable. See [API model aliases](#api-model-aliases). |
 | `--announce-served-name` | Off | Report the first `--served-model-name` in responses; needs `--served-model-name`. |
+| `--generation` | Off | Also make [images and videos](api.md#images-and-videos) over the API, one at a time, with the installed models of [`splash generate`](generate.md). |
+| `--generation-adapters` | None | The folder of the `.safetensors` LoRAs that a request for an image or a video may name; needs `--generation`. |
 | `--sampling-default` | None (the served family's published `temperature`, `top_p`, `top_k` and `min_p`; the neutral value for the rest) | Value of a sampling field that a request leaves out; repeatable, e.g. `temperature=0.6`. See [sampling](api.md#sampling). |
 | `--reasoning-effort` | `SPLASH_REASONING_EFFORT` or each request's own | Effort of every Chat, Responses and Messages request, whatever the request asks; `none` (or `off`) turns thinking off where the model can. See [default reasoning effort](#default-reasoning-effort). |
 | `--default-reasoning-effort` | `SPLASH_DEFAULT_REASONING_EFFORT` or the template's | Effort of Chat and Responses requests that set none. See [default reasoning effort](#default-reasoning-effort). |
@@ -325,7 +330,8 @@ that file permissions decide who connects:
   `PATH.lock`.
 
 **Several servers.** `--port 8001` or `SPLASH_PORT=8001` selects another port, for
-the server and for the agent commands (`splash pi --port 8001`). Each server
+the server, for the agent commands (`splash pi --port 8001`) and for
+[`splash generate --rewrite`](generate.md#a-fuller-prompt). Each server
 plans its memory as if it ran alone, so give each a `--max-memory` that leaves
 room for the others: **when nearly all memory is held for the GPU, macOS can
 freeze and restart.** A server that released its weights while idle needs that
@@ -747,10 +753,11 @@ already downloaded: installed models keep using their files where they are.
 
 | Path | Holds |
 | --- | --- |
-| `~/Library/Application Support/Splash` | The data directory: `models/` (links into the Hugging Face cache), `runtime/` (locks and [serve records](#serve-record)), `pin-owners/` (which installation uses which download) and `thinking.key`, which encrypts the reasoning that Messages hides and the persistent cache. A source checkout keeps the first two in `install/models` and `build/runtime`. |
+| `~/Library/Application Support/Splash` | The data directory: `models/` (links into the Hugging Face cache), `runtime/` (locks and [serve records](#serve-record); what ComfyUI reads of Splash's nodes and models), `comfyui.json` (which ComfyUI [`splash comfyui`](generate.md#comfyui) opened last), `pin-owners/` (which installation uses which download) and `thinking.key`, which encrypts the reasoning that Messages hides and the persistent cache. A source checkout keeps the first two in `install/models` and `build/runtime`. |
 | Hugging Face cache (`HF_HUB_CACHE`, by default `~/.cache/huggingface/hub`) | Models and drafts. |
 | `~/Library/Caches/Splash/prefix-cache` (`--cache-dir`) | The [persistent cache](#persistent-cache), encrypted, with `--persistent-cache` only. |
 | `$TMPDIR/splash-cache-*` | The [SSD cache](#ssd-cache) without `--persistent-cache`, encrypted, unlisted and gone when the engine exits. It follows `TMPDIR`, not `--cache-dir`. |
+| `$TMPDIR/splash-generation-*` | With `--generation`, a folder for each [image or video](api.md#images-and-videos) that waits, is made or stays: the files its request sent, until it ends, and the last 32 videos. The server deletes it as it stops; one that a crash left goes when macOS clears `$TMPDIR`. |
 | Other files in `$TMPDIR` | The PDFs and videos of a request, the pages rendered from the PDFs and the frames of the videos, in plain text while the request uses them. They are then deleted; the drive can keep their blocks until it reuses them. |
 | `splash-ane` in macOS's cache directory of your user (`getconf DARWIN_USER_CACHE_DIR`) | The Neural Engine's programs for your models, which can take a few GB, and what Splash measured of them on this Mac. You may delete it while no server runs; the next start makes and measures them again. |
 | `~/Library/Logs/Splash/crash` | [Crash traces](internals.md#failures-and-crash-traces) in plain text, with `SPLASH_CRASH_TRACE=1` only. |
