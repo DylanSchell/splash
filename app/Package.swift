@@ -18,6 +18,7 @@ let package = Package(
             name: "Splash",
             dependencies: [.product(name: "Sparkle", package: "Sparkle"), .product(name: "SwiftTerm", package: "SwiftTerm")],
             path: "Sources/Splash",
+            // The Chat's transcript is a web page, in Transcript/. The other is a link to the installer's.
             resources: [.copy("Transcript")],
             // Sparkle.framework: in Contents/Frameworks of Splash.app, beside the executable in .build.
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",

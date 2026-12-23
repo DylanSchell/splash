@@ -70,7 +70,7 @@ LANGUAGE_KEYS = {"target_format", "vision_format"}
 # what its chat template makes of the reasoning efforts (reasoning, as
 # /v1/models reports it; null where its tokenizer does not load), by which
 # the app offers Thinking's choices; an assembly made before 1.7.4 does not.
-OPTIONAL_RECORD_KEYS = {"vision_unavailable", "quantizable_weights", "reasoning"}
+OPTIONAL_RECORD_KEYS = {"vision_unavailable", "tower_sources", "quantizable_weights", "reasoning"}
 FILE_RECORD_KEYS = {"path", "bytes", "mtime_ns", "digest"}
 # An earlier release also recorded each file's change time, which its
 # records are read without (current_file_record).
@@ -298,6 +298,12 @@ def _well_formed_language(record):
         set(record) - OPTIONAL_RECORD_KEYS
         == RECORD_KEYS | LANGUAGE_KEYS | ({"metadata"} if gguf_target else set())
         and isinstance(record.get("vision_unavailable", ""), str)
+        and type(record.get("tower_sources", 1)) is int
+        and (
+            "tower_sources" not in record
+            or "vision_unavailable" in record
+            or record.get("vision_format") != "none"
+        )
         and isinstance(record.get("quantizable_weights"), bool | None)
         and isinstance(record.get("reasoning"), dict | None)
         and ("vision_unavailable" not in record or record["vision_format"] == "none")

@@ -32,12 +32,41 @@ final class Installer {
     }
 
     struct Failure: Decodable, Equatable {
-        /// "not_found", "offline", "interrupted", "auth" and "disk" are worded by the app; any other shows `message`.
+        /// "not_found", "offline", "interrupted", "auth", "gated" and "disk" are worded by the app;
+        /// any other shows `message`.
         let kind: String?
         let message: String
         /// Bytes, only for a disk found too small before the download (install/hub.py _require_room).
         var needed: Int64?
         var available: Int64?
+        /// For access refused, the Hub's status, whether a token went with the request, and of a
+        /// model whose license is to be accepted first the page to do so on (`failure_details` in
+        /// `install/hub.py`).
+        var status: Int?
+        var signed_in: Bool?
+        var page: URL?
+
+        /// The failure a line of the installer's output reports, if it is an error event.
+        init?(line: String) {
+            guard let failure: Failure = Installer.event("error", in: line) else { return nil }
+            self = failure
+        }
+    }
+
+    /// Access that Hugging Face refused, for the user to accept a license or to sign in
+    /// (`RefusalRow`).
+    struct Refusal: Equatable {
+        /// Where the license is accepted, where that is what it lacks.
+        let page: URL?
+        let status: Int
+        let signedIn: Bool
+        /// Whose token it was asked for with.
+        let access: HubAccess
+
+        init?(_ failure: Failure, with access: HubAccess) {
+            guard let status = failure.status, let signedIn = failure.signed_in else { return nil }
+            (page, self.status, self.signedIn, self.access) = (failure.page, status, signedIn, access)
+        }
     }
 
     /// What a check for updates found (`prepared`, install/upstream.py).
@@ -48,6 +77,13 @@ final class Installer {
         case unreachable
         /// The update couldn't be installed, and the installed version stays.
         case kept
+
+        /// The outcome a line of the installer's output reports, if it is a `prepared` event.
+        init?(line: String) {
+            struct Event: Decodable { let outcome: Outcome }
+            guard let event: Event = Installer.event("prepared", in: line) else { return nil }
+            self = event.outcome
+        }
     }
 
     /// A line of its output, by the `event` it names (install/models.py, `--json-progress`); nil for any other.
@@ -74,6 +110,22 @@ final class Installer {
         }
     }
 
+    private struct Named: Decodable { let event: String }
+
+    /// What a line of the installer's output reports, if it is its JSON event `name`.
+    nonisolated private static func event<Event: Decodable>(_ name: String, in line: String) -> Event? {
+        let data = Data(line.utf8)
+        guard line.hasPrefix("{"), (try? JSONDecoder().decode(Named.self, from: data))?.event == name else { return nil }
+        return try? JSONDecoder().decode(Event.self, from: data)
+    }
+
+    /// The bytes a line of the installer's output says a removal freed, if it is a `removed` event.
+    nonisolated static func freed(line: String) -> Int64? {
+        struct Event: Decodable { let bytes: Int64 }
+        let event: Event? = Installer.event("removed", in: line)
+        return event?.bytes
+    }
+
     enum Result: Equatable {
         case checked(Outcome)
         /// Zero where its files weren’t found, or other models or tools may use them.
@@ -92,7 +144,10 @@ final class Installer {
         }
     }
 
-    /// A failure in words a user can act on; a full disk is worded for the model asked for, even while its draft downloads.
+    /// A failure installing `model`, in words a user can act on; access refused has its own
+    /// (`Refusal.remedy`). A disk without room is worded for the model asked for, whichever of its
+    /// repositories was downloading, its draft's first: by its figures, where the check before the
+    /// download found it; without, where the disk filled during it.
     nonisolated static func problem(_ failure: Failure, model: String) -> String {
         let name = model.split(separator: ":")[0]
         switch failure.kind {
@@ -117,7 +172,8 @@ final class Installer {
     }
 
     enum Work: Equatable {
-        case download, check, removal
+        /// With what so many `steps` of an image or video model need.
+        case download(steps: Int? = nil), check, removal
         case component(ModelComponent, model: String)
 
         var isDownload: Bool {
@@ -135,6 +191,16 @@ final class Installer {
             case .removal: "Deleting \(name)"
             }
         }
+
+        /// That it failed at `model`, by the `names` to show for models.
+        func failure(_ model: String, names: (String) -> String) -> String {
+            switch self {
+            case .download: "\(names(model)) couldn’t download"
+            case .component(_, let target): "Couldn’t download \(model) for \(names(target))"
+            case .check: "Splash couldn’t check \(names(model)) for updates"
+            case .removal: "Splash couldn’t delete \(names(model))"
+            }
+        }
     }
 
     /// What one run of the installer does, and what came of it; a class, so that its progress redraws only what shows that.
@@ -149,8 +215,10 @@ final class Installer {
         /// The last event but a download's.
         var report: Event?
         var cancelled = false
+        /// Whose token the installer got, for what the app says of a refusal.
+        var access = HubAccess()
         /// Once it has ended.
-        var failure: (model: String, message: String)?
+        var failure: (model: String, message: String, refusal: Refusal?)?
         var finished: (model: String, result: Result)?
 
         init(_ model: String, _ work: Work) {
@@ -174,11 +242,11 @@ final class Installer {
     private var underWay: Run? { running ? run : nil }
 
     var running: Bool { child != nil }
-    var work: Work { run?.work ?? .download }
+    var work: Work { run?.work ?? .download() }
     var model: String? { underWay?.model }
     var progress: Progress? { underWay?.progress }
     var draftProgress: Progress? { underWay?.draftProgress }
-    var failure: (model: String, message: String)? { run?.failure }
+    var failure: (model: String, message: String, refusal: Refusal?)? { run?.failure }
     var finished: (model: String, result: Result)? { run?.finished }
 
     @ObservationIgnored var installed: (String) -> Void = { _ in }
@@ -207,26 +275,47 @@ final class Installer {
         return .seconds(Double(progress.total - progress.done) * elapsed / Double(progress.done - began.done))
     }
 
-    func start(_ model: String, _ work: Work = .download, textOnly: Bool = false) {
+    /// Downloads `model`, or checks it for updates (`Work`).
+    func start(_ model: String, _ work: Work = .download(), textOnly: Bool = false) {
+        launch(model, work, textOnly: textOnly, parts: [])
+    }
+
+    /// The installer's own name for `start`, as the page and the generation rows call it.
+    func install(_ model: String, _ work: Work = .download(), textOnly: Bool = false) {
+        start(model, work, textOnly: textOnly)
+    }
+
+    /// Removes `model`, an installed one, with the files of it that no other installation uses
+    /// (`install/models.py remove`), which a server serving it refuses. The models `parts`, which
+    /// are of use with it alone, go with it, or where one can't, as while it generates, all stay.
+    func remove(_ model: String, with parts: [String] = [], textOnly: Bool = false) {
+        launch(model, .removal, textOnly: textOnly, parts: parts)
+    }
+
+    private func launch(_ model: String, _ work: Work, textOnly: Bool, parts: [String]) {
         guard !running else { return }
-        run = Run(model, work)
+        let current = Run(model, work)
+        run = current
         resetLog(log)
         do {
             let command = switch work {
-            case .download, .check: runtime.installCommand(model, textOnly: textOnly)
-            case .removal: runtime.removeCommand(model)
+            case .download(let steps): runtime.installCommand(model, textOnly: textOnly, steps: steps)
+            case .check: runtime.installCommand(model, textOnly: textOnly)
+            case .removal: runtime.removeCommand(model, with: parts, textOnly: textOnly)
             case .component(let kind, _): runtime.componentCommand(kind, repo: model)
             }
             let removed = work == .removal ? runtime.trackRemoval(model) : nil
+            var environment = runtime.environment
+            if work != .removal { (environment, current.access) = runtime.hubAccess() }
             child = try record.start(
                 command,
-                environment: runtime.environment,
+                environment: environment,
                 log: log,
                 line: { [weak self] in Event(line: $0).map { self?.run?.take($0) } },
                 exited: { [weak self] in self?.exited($0, unlinked: removed) }
             )
         } catch {
-            run?.failure = (model, "Splash couldn’t start: \(error.localizedDescription)")
+            current.failure = (model, "Splash couldn’t start: \(error.localizedDescription)", nil)
             return
         }
         guard work != .removal else { return }
@@ -246,6 +335,13 @@ final class Installer {
         if !running { run = nil }
     }
 
+    /// Clears a failure the user has read.
+    func dismissFailure() {
+        guard !running else { return }
+        run?.failure = nil
+        if run?.finished == nil { run = nil }
+    }
+
     /// Stops the download an earlier launch left running; its record stays until it has ended.
     func stopLeftover(stopping: () -> Void = {}) async {
         await record.stopLeftover(olderApps: runtime.runsInstaller, stopping: stopping)
@@ -259,26 +355,26 @@ final class Installer {
         let model = run.model
         // A failure after the unlink still forgets the selection.
         if run.work == .removal { changed(status == 0 || unlinked?() == true ? model : nil) }
-        guard status == 0 else {
-            guard !run.cancelled else { return }
-            let message = if case .error(let failure) = run.report { Self.problem(failure, model: model) } else {
-                "It stopped unexpectedly. The log has the details."
+        if status == 0 {
+            switch (run.work, run.report) {
+            case (.download, _): installed(model)
+            case (.component, _) where run.cancelled: break
+            case (.component(let kind, let target), .component(let component))
+                where component.kind == kind && component.repo == model && component.path.hasPrefix("/"):
+                componentInstalled(target, component)
+            case (.component, _): run.failure = (model, "The download did not return a folder for this selection.", nil)
+            case (.check, let report):
+                if case .prepared(let outcome) = report { run.finished = (model, .checked(outcome)) }
+                changed(nil)
+            case (.removal, .removed(let bytes)): run.finished = (model, .deleted(freed: bytes))
+            case (.removal, _): break
             }
-            run.failure = (model, message)
-            return
+        } else if !run.cancelled {
+            let failure: Failure? = if case .error(let failure) = run.report { failure } else { nil }
+            let message = failure.map { Self.problem($0, model: model) } ?? "It stopped unexpectedly. The log has the details."
+            run.failure = (model, message, failure.flatMap { Refusal($0, with: run.access) })
         }
-        switch (run.work, run.report) {
-        case (.download, _): installed(model)
-        case (.component, _) where run.cancelled: break
-        case (.component(let kind, let target), .component(let component))
-            where component.kind == kind && component.repo == model && component.path.hasPrefix("/"):
-            componentInstalled(target, component)
-        case (.component, _): run.failure = (model, "The download did not return a folder for this selection.")
-        case (.check, let report):
-            if case .prepared(let outcome) = report { run.finished = (model, .checked(outcome)) }
-            changed(nil)
-        case (.removal, .removed(let bytes)): run.finished = (model, .deleted(freed: bytes))
-        case (.removal, _): break
-        }
+        // What a download got until it stopped is no longer to download.
+        if status != 0, run.work != .removal { changed(nil) }
     }
 }

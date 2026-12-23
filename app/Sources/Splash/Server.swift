@@ -302,10 +302,12 @@ final class Server {
         guard let adapter = settings["--loop-adapter"] else { return serve(model, from: start) }
         // The server starts offline (`--offline`), so the adapter is fetched first.
         step = .adapter
+        let (environment, access) = runtime.hubAccess()
+        adapterAccess = access
         do {
             child = try record.start(
                 runtime.loopAdapterCommand(adapter),
-                environment: runtime.environment,
+                environment: environment,
                 log: log,
                 from: start,
                 line: { [weak self] in self?.fetching($0) },
@@ -338,6 +340,8 @@ final class Server {
     }
 
     private var adapterFailure: Installer.Failure?
+    /// Whose token that fetch got.
+    private var adapterAccess = HubAccess()
 
     private func fetching(_ line: String) {
         switch Installer.Event(line: line) {
@@ -364,8 +368,10 @@ final class Server {
     private func fetched(_ status: Int32, model: String, from start: UInt64) {
         guard finishedChild() else { return }
         if status != 0 {
-            let reason = adapterFailure.map { Installer.problem($0, model: settings["--loop-adapter"] ?? "") }
-            phase = .failed("Splash couldn’t get the Loop adapter. " + (reason ?? "The log has the details."))
+            let refusal = adapterFailure.flatMap { Installer.Refusal($0, with: adapterAccess) }
+            let reason = refusal?.remedy ?? adapterFailure.map { Installer.problem($0, model: settings["--loop-adapter"] ?? "") }
+            let license = refusal?.page.map { ": its license has to be accepted first, on \($0.absoluteString)" }
+            phase = .failed("Splash couldn’t get the Loop adapter\(license ?? ""). " + (reason ?? "The log has the details."))
         } else {
             step = .starting
             stepSince = .now

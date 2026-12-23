@@ -8,6 +8,9 @@ import Observation
 final class AppState {
     enum Section: Hashable { case server, chat }
 
+    /// The Server's two tabs: the language models, which serve, and those that make images and videos.
+    enum ModelsTab: String { case language, media }
+
     /// Where the app keeps what it writes: the logs of its server and downloads, and the chats.
     struct Folders {
         let logs: URL
@@ -27,11 +30,17 @@ final class AppState {
     let runtime: Runtime
     /// Where the API key is kept.
     let keychain: Keychain
+    /// The account on Hugging Face that downloads.
+    let account: HubAccount
     /// Where the preferences and the records of what the app runs (`ChildRecord`) are kept.
     let defaults: UserDefaults
     let server: Server
     let installer: Installer
+    /// What makes images and videos in the browser, while they run.
+    let page: ToolRun
+    let comfyUI: ToolRun
     let catalog: Catalog
+    let generationCatalog: GenerationCatalog
     let chats: ChatStore
     /// The count of the next prompt, which the composer's ring shows.
     let chatContext = ChatContext()
@@ -50,7 +59,8 @@ final class AppState {
     let drawer: Drawer
     var showsDrawer = false
     var drawerHeight: CGFloat = 280
-    /// The models to pick from: of a family this runtime serves or a file not prepared yet, but none whose files are gone.
+    /// The models to pick from: of a family this runtime serves or a file not prepared yet, but none whose files are gone
+    /// and none that make images and videos (they are listed apart: `generationModels`).
     var installed: [InstalledModel] { offered.filter { $0.missingFrom == nil } }
     /// The installed models whose files are gone, but for the one downloading; none while cached models are looked for.
     var incomplete: [InstalledModel] {
@@ -58,12 +68,20 @@ final class AppState {
         return offered.filter { $0.missingFrom != nil && $0.id != installer.model && $0.id != arriving }
     }
     private var offered: [InstalledModel] {
+        let listedModels = listedModels.filter { !generationCatalog.holds($0) }
         guard !families.isEmpty else { return listedModels }
         return listedModels.filter { model in model.family.map { families[$0] != nil } ?? true }
     }
     /// The models on this Mac as last listed, of every family.
-    private var listedModels: [InstalledModel] = []
-    /// What each family makes of the launch options; empty until the runtime reports it, when every option and model shows.
+    private(set) var listedModels: [InstalledModel] = []
+    /// What the Hugging Face cache has for the image and video models, as last looked at
+    /// (`refresh`).
+    private(set) var generationCache = GenerationCache()
+    /// The bytes the volume of a folder has free.
+    @ObservationIgnored var freeSpace: @Sendable (URL) -> Int64 = { $0.freeSpace }
+    /// What each model family the runtime serves makes of the launch options, by its name, as the
+    /// runtime reports it at launch; none before, or where the report failed: every option then
+    /// shows and passes, and every model is offered.
     private(set) var families: [String: ModelFamily] = [:]
     private(set) var blocker: Blocker?
     /// Whether the checks of `launch` are done; nothing starts before.
@@ -75,6 +93,10 @@ final class AppState {
     var windowShows = true { didSet { server.unwatched = !windowShows && !panelShows } }
     @ObservationIgnored var panelShows = false { didSet { server.unwatched = !windowShows && !panelShows } }
     var section = Section.server
+    /// The Server's tab, from one launch to the next.
+    var modelsTab: ModelsTab {
+        didSet { defaults.set(modelsTab.rawValue, forKey: Preference.modelsTab) }
+    }
     /// The launch options the next start uses; their API key reaches the Keychain once typed
     /// (`keepKey`).
     var options: ServeSettings {
@@ -107,7 +129,9 @@ final class AppState {
         self.runtime = runtime
         self.keychain = keychain
         self.defaults = defaults
+        account = HubAccount(keychain: keychain.item(of: "Hugging Face token"), runtime: runtime)
         showsSidebar = defaults.object(forKey: Preference.sidebar) as? Bool ?? true
+        modelsTab = defaults.string(forKey: Preference.modelsTab).flatMap(ModelsTab.init) ?? .language
         options = ServeSettings.current(defaults)
         modelFiles = Self.keptModelFiles(defaults)
         downloaded = defaults.data(forKey: Preference.components).flatMap {
@@ -118,8 +142,14 @@ final class AppState {
         draft = Draft(files: chats.attachments, kept: chats.drafts) { [chats] in chats.selection }
         server = Server(runtime: runtime, log: folders.logs.appending(path: "server.log"), defaults: defaults)
         installer = Installer(runtime: runtime, log: folders.logs.appending(path: "install.log"), defaults: defaults)
+        page = ToolRun(.create, runtime: runtime, log: folders.logs.appending(path: "create.log"), defaults: defaults,
+                       key: Preference.pagePID, shell: shell)
+        comfyUI = ToolRun(.comfyui, runtime: runtime, log: folders.logs.appending(path: "comfyui.log"), defaults: defaults,
+                          key: Preference.comfyUIPID, shell: shell)
         catalog = Catalog(contentsOf: runtime.suggestedModels)
+        generationCatalog = GenerationCatalog(contentsOf: runtime.generationModels)
         transcript = Transcript(runtime: runtime, attachments: chats.attachments)
+        comfyUI.missing = { [weak self] in self?.chooseComfyUI(notIn: $0) }
         installer.installed = { [weak self] in self?.didInstall($0) }
         installer.componentInstalled = { [weak self] model, component in
             self?.didDownload(component, for: model)
@@ -175,7 +205,7 @@ final class AppState {
     }
 
     /// Whether the app runs something it must stop or wait for before it quits.
-    var busy: Bool { server.running || installer.running || cachedInstaller != nil }
+    var busy: Bool { server.running || installer.running || page.running || comfyUI.running || cachedInstaller != nil }
 
     /// Whether the models the Hugging Face cache holds are still being looked for.
     var findingCachedModels: Bool { cachedInstaller != nil }
@@ -267,6 +297,7 @@ final class AppState {
 
     /// With its variant where another model has the same name, or its ID where that one is of the same variant.
     func displayName(of id: String) -> String {
+        if let model = generationCatalog[id] { return name(of: model) }
         let name = catalog.name(of: id)
         let others = offered.filter { $0.id != id && catalog.name(of: $0.id) == name }
         guard !others.isEmpty else { return name }
@@ -305,6 +336,9 @@ final class AppState {
         await listed()
         await installer.stopLeftover { self.launchWait = "Stopping the download Splash left running…" }
         await server.stopLeftover { self.launchWait = "Stopping the model Splash left running…" }
+        for run in [page, comfyUI] {
+            await run.record.stopLeftover(olderApps: { _ in false }) { self.launchWait = "Stopping \(run.tool.name) Splash left running…" }
+        }
         families = await served.value
         server.families = families
         launchWait = nil
@@ -421,9 +455,26 @@ final class AppState {
         start(model)
     }
 
-    func download(_ model: String) {
+    /// Downloads `model`, an image or video model with what so many `steps` need.
+    func download(_ model: String, steps: Int? = nil) {
         guard ready else { return }
-        installer.start(model, textOnly: settings(for: model).textOnly)
+        // Where its progress shows, for one asked for by its ID in the other tab.
+        modelsTab = tab(of: model)
+        // A launch option, which an image or video model doesn't take.
+        installer.install(model, .download(steps: steps), textOnly: generationCatalog[model] == nil && settings(for: model).textOnly)
+    }
+
+    /// Asks again for what the installer failed to get, with its button's title; nil after a
+    /// deletion, and for a file of a model that is no longer here.
+    var installAgain: (title: String, run: () -> Void)? {
+        guard let model = installer.failure?.model else { return nil }
+        switch installer.work {
+        case .download(let steps): return ("Download Again", { self.download(model, steps: steps) })
+        case .component(let kind, let target):
+            return isInstalled(target) ? ("Download Again", { self.downloadComponent(kind, repo: model, for: target) }) : nil
+        case .check: return ("Check Again", { self.checkForUpdates(model) })
+        case .removal: return nil
+        }
     }
 
     /// What quitting now would cut off.
@@ -469,6 +520,7 @@ final class AppState {
         // A deletion cut short would leave files no one uses: the quit waits for it.
         if installer.work != .removal { installer.cancel() }
         server.stop()
+        stopTools()
         cachedInstaller?.stop(SIGINT, killAfter: .seconds(5))
     }
 
@@ -644,8 +696,11 @@ final class AppState {
         guard exists || chooseAgentFolder(missing: agentFolder != nil), let folder = agentFolder else { return }
         var environment = runtime.userEnvironment
         environment["SPLASH_API_KEY"] = server.settings.apiKey
-        drawer.add(TerminalSession(shell: drawer.shell(), environment: environment, folder: folder,
-                                   typing: agent.command(runtime: runtime, port: server.settings.port)))
+        openTerminal(typing: agent.command(runtime: runtime, port: server.settings.port), environment: environment, folder: folder)
+    }
+
+    private func openTerminal(typing line: String, environment: [String: String], folder: URL = .homeDirectory) {
+        drawer.add(TerminalSession(shell: drawer.shell(), environment: environment, folder: folder, typing: line))
         showDrawer(.terminal)
         NSApp.activate()
     }
@@ -660,7 +715,14 @@ final class AppState {
         return settings.address().appending(path: "v1").absoluteString
     }
 
-    /// Only the latest listing counts, and the model that runs stays listed as it was; `picking` is picked once it is done.
+    /// Lists the models installed here, the suggested ones first in the list's order, then the model
+    /// files on this Mac the user added, measured, with the family of their preparation once
+    /// prepared; the model that runs stays listed as it was while it runs, its files gone or taken
+    /// off the list. It reads them off the main thread, as the Hugging Face cache may be on another
+    /// volume and a folder picked large, and the list stays as it was until it is done; only the
+    /// latest listing counts. `picking` is picked once that listing is done, as the pick of a model
+    /// not listed falls to the first one listed (`selection`). It looks at what the Hugging Face
+    /// cache has for the image and video models too.
     @discardableResult
     func refresh(picking model: String? = nil) -> Task<Void, Never> {
         let runtime = runtime
@@ -668,11 +730,12 @@ final class AppState {
         let files = modelFiles
         let downloads = downloaded.map(\.path)
         let textOnly = options["--language-only"]
+        let (freeSpace, generationCatalog) = (freeSpace, generationCatalog)
         if let model { picking = model }
         listings += 1
         let count = listings
         let task = Task {
-            let (found, gone) = await Task.detached {
+            let (found, gone, generationCache) = await Task.detached {
                 let models = runtime.installedModels() + paths.map { path in
                     var local = InstalledModel.local(path)
                     var settings = ServeSettings(projector: files[path]?.projector, draft: files[path]?.draft, lora: files[path]?.lora)
@@ -684,10 +747,12 @@ final class AppState {
                     }
                     return local
                 }
-                return (models, Set(downloads.filter { !FileManager.default.fileExists(atPath: $0) }))
+                return (models, Set(downloads.filter { !FileManager.default.fileExists(atPath: $0) }),
+                        runtime.generationCache(of: generationCatalog, free: freeSpace))
             }.value
             guard count == listings else { return }
             if missingDownloads != gone { missingDownloads = gone }
+            if generationCache != self.generationCache { self.generationCache = generationCache }
             let whole = { (model: InstalledModel) in model.missingFrom == nil }
             let kept = listedModels.filter { model in
                 server.running && server.model == model.id && whole(model)
@@ -701,7 +766,8 @@ final class AppState {
             if let arriving, listed.contains(where: { $0.id == arriving && whole($0) }) { self.arriving = nil }
             if let picked = picking {
                 picking = nil
-                selection = picked
+                // An image or video model isn't the Server's to start.
+                if generationCatalog[picked] == nil { selection = picked }
             }
         }
         listing = task
@@ -832,10 +898,14 @@ final class AppState {
             && !findingCachedModels
     }
 
-    /// Deletes every installation of `model`, with the files nothing else uses.
+    /// Deletes `model`, a model Splash installed, with the files of it nothing else uses: every
+    /// installation of it, Text only's too, whatever the launch options; one installed with Text
+    /// only alone by that option, as the model alone names no installation then. The parts of a
+    /// video model go with it.
     func delete(_ model: String) {
         guard canDelete(model) else { return }
-        installer.start(model, .removal)
+        let parts = generationCatalog[model].map(parts(of:)) ?? []
+        installer.remove(model, with: parts.map(\.id).filter { $0 != model }, textOnly: installed.first { $0.id == model }?.textOnly == true)
     }
 
     /// Asks the Hub whether `model` or its draft has moved on, and installs what has, as its
