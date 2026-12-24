@@ -127,7 +127,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         }
         case TargetSource::Gguf: {
           GgufTargetLoader loader(backend, images, findTargetGgufs(directory), ggufTargetPlan(layout), table,
-                                  experts, options.weights);
+                                  experts, options.weights, options.numExperts.has_value());
           return readTarget(backend, images, descriptor, layout, std::ref(loader));
         }
         }
@@ -144,14 +144,16 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
 
 QwenTargetGeometry plannedTargetGeometry(metal::MetalBackend &backend, const std::filesystem::path &root,
                                          const ModelDescriptor &descriptor, uint64_t streamedTableBytes,
-                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights) {
+                                         std::shared_ptr<SsdReaders> readers, gguf::Float16Weights weights,
+                                         std::optional<uint32_t> numExperts) {
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
   // Released before the first image, the images load reserved.
   WeightImages images(backend, descriptor.sourceIdentity);
   images.release();
   const TargetWeights target =
       loadTarget(backend, images, root, descriptor,
-                 {.streamedTableBytes = streamedTableBytes, .readers = std::move(readers), .weights = weights});
+                 {.streamedTableBytes = streamedTableBytes, .numExperts = numExperts,
+                  .readers = std::move(readers), .weights = weights});
   return std::visit(
       [&](const auto &weights) { return qwenTargetGeometry(weights, descriptor.draft.targetLayerIds()); }, target);
 }

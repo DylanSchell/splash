@@ -978,6 +978,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   const auto storesOf = [&](const StreamedMemoryPlan &plan) {
     return model::ModelLoadOptions{.streamedTableBytes = plan.tableBytes,
                                    .tableFileCache = config.pleFileCache,
+                                   .numExperts = config.numExperts,
                                    .expertMemoryBytes = plan.expertBytes,
                                    .expertFileCache = config.expertFileCache,
                                    .expertFloorBytes = plan.expertFloorBytes,
@@ -994,6 +995,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     streamable = model::streamableWeights(config.modelRoot, config.model,
                                           {.streamExperts = true,
                                            .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
+                                           .ignoreExpertUsedCount = config.numExperts.has_value(),
                                            .weights = config.weights});
     if (!streamable.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
@@ -1005,11 +1007,15 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                          "loads with the weights");
     reportIgnoredSetting("--expert-memory", config.expertMemory, streamable.expertBytes, config.model.name,
                          "routed experts", "load with their layers");
+    if (config.numExperts)
+      logLine(config.model.name, " uses ", *config.numExperts, " of ",
+              std::visit([](const auto &layout) { return layout.experts; }, config.model.target),
+              " routed experts per token (--num-experts).");
     // A table that may stream streams through its smallest row cache while
     // the target's files give its geometry.
     plannedTarget = model::plannedTargetGeometry(*backend, config.modelRoot, config.model,
                                                  streamable.tableBytes ? streamable.tableMinimumBytes : 0, readers,
-                                                 config.weights);
+                                                 config.weights, config.numExperts);
     planArenas(plannedTarget);
     // Refuse a model that cannot fit before loading its weights: beside them
     // the plan needs at least their arenas, the runtime reserves, one lane's

@@ -317,6 +317,10 @@ enum class Float16Weights : uint8_t { Q8_0, Published };
 struct PlanOptions {
   bool streamExperts = false;
   bool streamTable = false;
+  // --num-experts replaced the target's routed count each token uses: a
+  // GGUF's expert_used_count still names the count its weights were trained
+  // with, which the override need not match.
+  bool ignoreExpertUsedCount = false;
   Float16Weights weights = Float16Weights::Published;
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values, uint32_t type)> exactlyMxfp8{};
   std::function<bool(const WeightSource &file, uint64_t offset, uint64_t values)> exactlyBfloat16{};

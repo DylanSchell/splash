@@ -90,6 +90,10 @@ struct NativeArguments final {
   // without the option) or loaded whole (off)
   // (RuntimeResourcesConfig::pleMemory, expertMemory).
   StreamedSetting pleMemory, expertMemory;
+  // --num-experts EXPERTS: the routed experts each token uses, in place of
+  // the model's configuration and up to the count its files serve
+  // (RuntimeResourcesConfig::numExperts).
+  std::optional<uint32_t> numExperts;
   // --expert-file-cache on|off (RuntimeResourcesConfig::expertFileCache).
   bool expertFileCache = false;
   // --ple-file-cache on|off|auto (RuntimeResourcesConfig::pleFileCache).

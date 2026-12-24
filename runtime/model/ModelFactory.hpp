@@ -49,10 +49,14 @@ using TargetWeights = std::variant<Qwen3_8Weights, Qwen3_6MoeWeights, Qwen4ExpWe
 // which KV reads share. The target's 16-bit projections load as `weights`
 // says (gguf::float16Planes, --weights). A streamed table reads its rows as
 // tableFileCache asks of its format on this Mac (tableFileCacheOf,
-// SparseRowStoreOptions::fileCache, --ple-file-cache).
+// SparseRowStoreOptions::fileCache, --ple-file-cache). `numExperts` states
+// the descriptor's --num-experts override, which lets a GGUF's
+// expert_used_count name its trained count rather than the routed count it
+// serves.
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   TableFileCache tableFileCache = TableFileCache::Auto;
+  std::optional<uint32_t> numExperts;
   uint64_t expertMemoryBytes = 0;
   bool expertFileCache = false;
   uint64_t expertFloorBytes = 0;
@@ -207,7 +211,8 @@ loadModel(metal::MetalBackend &backend,
                                                        const ModelDescriptor &descriptor,
                                                        uint64_t streamedTableBytes,
                                                        std::shared_ptr<SsdReaders> readers,
-                                                       gguf::Float16Weights weights);
+                                                       gguf::Float16Weights weights,
+                                                       std::optional<uint32_t> numExperts = {});
 
 // The FFN layers of a target whose every layer's FFN is dense (denseFfn),
 // which the prefill FFN's Neural Engine split (ops::AneFfn) may take; none

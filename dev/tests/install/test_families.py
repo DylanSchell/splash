@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[3]
 # engine's facts of its layout and the family's release give them.
 UNUSABLE = {
     "Qwen3.8-27B": {
+        "--num-experts",
         "--expert-memory",
         "--expert-file-cache",
         "--ple-memory",
@@ -74,6 +75,7 @@ UNUSABLE = {
     # opens its reasoning itself, in a message to itself, which a thinking
     # budget caps from its header; it has no recurrent state.
     "Muse-Glimmer-1.5-30B": {
+        "--num-experts",
         "--expert-memory",
         "--expert-file-cache",
         "--state-format",

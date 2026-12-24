@@ -1312,7 +1312,8 @@ namespace {
 // compute: the RoPE base and rotated dimensions, the RMS epsilon and no RoPE
 // scaling; and the keys and arrays of what the family adds. Throws GgufError
 // naming every mismatch.
-void requireMetadata(const GgufFile &file, std::string_view architecture, const QwenTargetDimensions &geometry) {
+void requireMetadata(const GgufFile &file, std::string_view architecture, const QwenTargetDimensions &geometry,
+                     const PlanOptions &options) {
   const GgufMetadata &metadata = file.metadata();
   const std::string arch(architecture);
   MetadataCheck check(file, architecture);
@@ -1345,7 +1346,9 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   withFamily(architecture, [&](auto family) { family.metadata(expect, expectFloat, expectArray, geometry); });
   if (geometry.ffnKind == QwenFfnKind::SparseMoe) {
     expect("expert_count", geometry.experts);
-    expect("expert_used_count", geometry.expertsPerToken);
+    // An override routes another count than the file's trained one; the
+    // weights still hold every expert the file holds.
+    if (!options.ignoreExpertUsedCount) expect("expert_used_count", geometry.expertsPerToken);
     expect("expert_feed_forward_length", geometry.expertIntermediateSize);
     expect("expert_shared_feed_forward_length",
            uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
@@ -1397,7 +1400,7 @@ void MetadataCheck::finish() const {
 
 std::vector<Image> planImages(const GgufFile &file, std::string_view architecture,
                               const QwenTargetDimensions &geometry, PlanOptions options) {
-  requireMetadata(file, architecture, geometry);
+  requireMetadata(file, architecture, geometry, options);
   std::vector<Image> images = withFamily(
       architecture, [&](auto family) { return familyImages<decltype(family)>(file, geometry, options); });
   if (file.rotation()) requireRotation(file, geometry, images);

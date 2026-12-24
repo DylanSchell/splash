@@ -56,8 +56,10 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
   result.loadedBytes = loadedBytes(streamed);
   for (const gguf::Image &image : streamed)
     if (image.streamedRows) {
-      result.tableBytes =
-          loadedBytes(plan({.streamExperts = streams.streamExperts, .weights = streams.weights})) - result.loadedBytes;
+      result.tableBytes = loadedBytes(plan({.streamExperts = streams.streamExperts,
+                                            .ignoreExpertUsedCount = streams.ignoreExpertUsedCount,
+                                            .weights = streams.weights})) -
+                          result.loadedBytes;
       const SparseRowStoreOptions rows = streamedTableRows(layout);
       result.tableRowBytes = image.streamedRows->rowBytes;
       const uint64_t working =
@@ -70,9 +72,12 @@ StreamableWeights targetWeights(const Layout &layout, const Plan &plan, gguf::Pl
                         image.streamedRows->rowBytes);
     }
   if (streams.streamExperts) {
-    result.expertBytes =
-        loadedBytes(plan({.streamTable = result.tableBytes != 0, .weights = streams.weights})) - result.loadedBytes +
-        residentExpertSlotsBytes(layout.experts);
+    result.expertBytes = loadedBytes(
+                             plan({.streamTable = result.tableBytes != 0,
+                                   .ignoreExpertUsedCount = streams.ignoreExpertUsedCount,
+                                   .weights = streams.weights})) -
+                             result.loadedBytes +
+                         residentExpertSlotsBytes(layout.experts);
     StreamedBlocks blocks;
     blocks.blocks = gguf::streamedExperts(
         std::span(streamed).subspan(firstMoeLayer, layerImages - firstMoeLayer));

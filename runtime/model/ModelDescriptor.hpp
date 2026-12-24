@@ -18,6 +18,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -25,6 +26,13 @@
 #include <vector>
 
 namespace splash::model {
+
+// A --num-experts count a target cannot serve: a target without routed
+// experts, or a count above the number of routed experts it serves.
+class ExpertCountError final : public std::invalid_argument {
+public:
+  using std::invalid_argument::invalid_argument;
+};
 
 using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout,
                                   MuseGlimmerLayout>;
@@ -140,8 +148,12 @@ struct ModelDescriptor final {
                                                   ops::VisionLayout vision,
                                                   TargetSource targetSource,
                                                   VisionSource visionSource);
-[[nodiscard]] ModelDescriptor
-inspectModelRoot(const std::filesystem::path &root);
+// MODEL_DIRECTORY, as its model.json and configs describe it before its
+// weights load. `numExperts`, when set, replaces the target's routed count
+// each token uses, after the family's and the checkpoint's expert count are
+// checked; a target without routed experts refuses it.
+[[nodiscard]] ModelDescriptor inspectModelRoot(const std::filesystem::path &root,
+                                               std::optional<uint32_t> numExperts = {});
 // The layout of the PEFT LoRA adapter in `directory` (a root's lora/, which
 // inspectModelRoot reads with it), from its adapter_config.json;
 // std::invalid_argument naming every key of a variant Splash does not apply.
@@ -199,7 +211,8 @@ struct FamilyFacts final {
 // a safetensors checkpoint's shards'. It plans the target from them as every
 // start plans it (gguf::planImages, safetensorsTargetPlan), without the
 // values a start reads (SafetensorsCheckpoint::holdsValues), and refuses what
-// a start would. With them it sets *weights to the target's weights under
+// a start would. `numExperts` applies the override a start's --num-experts
+// gives. With them it sets *weights to the target's weights under
 // the two --weights modes (gguf::weightModes); it leaves it unset for a
 // checkpoint without them.
 [[nodiscard]] std::string_view
@@ -207,7 +220,8 @@ inspectSourceConfiguration(std::string_view targetFormat, std::string_view visio
                            const std::filesystem::path &config,
                            const std::optional<std::filesystem::path> &targetHeaders,
                            const std::optional<std::filesystem::path> &draft,
-                           std::optional<gguf::WeightModes> *weights = nullptr);
+                           std::optional<gguf::WeightModes> *weights = nullptr,
+                           std::optional<uint32_t> numExperts = {});
 
 // Checks the vision tower that an upstream model's configuration describes
 // (inspectSourceConfiguration's arguments but the headers and draft) from

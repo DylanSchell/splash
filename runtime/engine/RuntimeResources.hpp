@@ -170,6 +170,11 @@ struct RuntimeResourcesConfig {
   // store. A size that holds every expert loads them with their layers and
   // says it is ignored, and so does a dense target.
   StreamedSetting expertMemory;
+  // --num-experts: the routed experts each token uses, in place of the
+  // model's configuration; the inspected model already holds it, and this
+  // states it for the GGUF planner, whose expert_used_count names the
+  // trained count.
+  std::optional<uint32_t> numExperts;
   // --expert-file-cache: allow cached reads of streamed experts on decode.
   bool expertFileCache = false;
   // --sparse-kv-memory: the target of a spill-capable target's hot block
