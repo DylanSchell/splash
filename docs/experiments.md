@@ -155,3 +155,40 @@ Investigation (author `botinate`): the issue has no comments; the author has a
 first token without reasoning, closed; #628, prompt-lookup copyspec drafting,
 closed) are unrelated to this patch; no gists. Conclusion: the described patch
 was never posted publicly and no integrable code location exists.
+
+## PR #1476 re-tested on mac-mini M4 Pro + UD-IQ4_XS
+
+The earlier verdict (no improvement) was measured on macstudio's M3 Ultra with
+`UD-Q8_K_XL`, whose attention projections, LM head and some projections/experts
+stay in BF16 and the Q8_K family — none of which are in #1476's
+`QUANT_REGISTER_TWO_CHAINS` set (`Group == 16`: Q6_K, Q3_K, Q2_K, IQ2_XS,
+IQ2_S, IQ1_M, NVFP4, NVFP4_64). So the patch had nothing to act on there.
+
+Re-tested on `mac-mini-desktop.local` (Apple M4 Pro, 14 cores, 64 GB, macOS
+27.2.1, Metal Toolchain v27.3) with `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` —
+the exact quant the PR measured its +7.2% on, which keeps Q6_K in the output
+head, draft head and hyper-connection up projections. M4 is Apple9, where the
+register tile runs (up to 32 rows), so the typed register stores apply.
+Baseline binary = main `4250b866` clone built on mac-mini; #1476 applied and
+rebuilt on the same checkout. Two runs each, medians compared.
+
+| case | baseline decode tok/s | #1476 decode tok/s | delta | TTFT baseline -> #1476 |
+|---|---|---|---|---|
+| short | 174.3 (173.4/175.2, SE ~4.5) | 189.4 (188.8/190.1, SE ~4.9) | **+8.69%** | 271.3 -> 271.8 ms (+0.17%) |
+| long | 136.2 (150.1/122.2) | 147.7 (150.7/144.8) | **+8.51%** | 36.19 -> 36.57 s (+1.03%) |
+| long replay | 133.0 (142.0/124.0) | 151.9 (150.5/153.3) | **+14.22%** | 59.5 -> 56.2 ms (-5.52%) |
+
+Per-run decode: both #1476 runs sit above both baseline runs on short and
+replay, with SE small relative to the gains — clear, not noise. Long r1 is
+comparable (150.1 vs 150.7) and r2 gains strongly (122.2 vs 144.8); the long
+median gain holds. All requests ok (16/16 short, 3/3 long).
+
+**Verdict: IMPROVES on this configuration** — reproduces the PR's claimed
+decode gain. The gain is format- and chip-dependent: it acts on IQ4_XS's
+Group==16 formats in the heads on Apple9's register tile, and does nothing on
+UD-Q8_K_XL (those formats absent from the set). #1476 therefore stays reverted
+on the `experiments` branch (whose baseline is macstudio + UD-Q8_K_XL, where it
+showed no gain); this mac-mini result is documented as validation of the
+format-dependency, not a branch commit. The mac-mini checkout is a clone of
+incoai/splash main, not the experiments branch; #1476 was applied there only
+for this validation run.
