@@ -192,3 +192,33 @@ showed no gain); this mac-mini result is documented as validation of the
 format-dependency, not a branch commit. The mac-mini checkout is a clone of
 incoai/splash main, not the experiments branch; #1476 was applied there only
 for this validation run.
+
+## PR #1485 — register-scales-ahead (IMPROVES, short case)
+
+Stacked on the tip after #1493 + #1472 (and the #1476 mac-mini doc). Applied
+CLEAN (`git apply --check` on `eff5ce55`), small change: `linear_gguf_sgmatrix.metal`
+(23 lines) + `docs/internals.md`. Built and bench ×2 on macstudio M3 Ultra,
+`UD-Q8_K_XL`, port 10040, vs baseline medians.
+
+| case | baseline | #1485 | delta |
+|---|---|---|---|
+| short decode | 238.07 (238.3/237.9, SE ~7.4) | 242.73 (242.3/243.2, SE ~9.3) | **+1.96%** |
+| short TTFT | 153.38 ms | 140.31 ms | **-8.52%** (clear) |
+| long decode | 193.73 (213.6/173.9, SE 18.4/3.6) | 190.18 (171.8/208.5, SE 10.7/18.6) | -1.83% (noise-swamped) |
+| long TTFT | 13,684 ms | 13,602 ms | -0.6% (marginal) |
+| long prefill | 2,424 tok/s | 2,439 tok/s | +0.61% (marginal) |
+| replay decode | 200.68 (216.9/184.5) | 204.98 (173.6/236.4) | +2.14% (noise-swamped) |
+| replay TTFT | 37.66 ms | 37.48 ms | -0.48% (marginal) |
+
+Short decode: both #1485 runs sit above both baseline runs (direction
+consistent) though the +1.96% gain is within SE (~7–11), so statistically
+marginal on its own; the short TTFT -8.52% is clear and notable. Long and
+replay decode deltas are swamped by the spread (SE 10–18, values swapped
+order) — no clear signal, not a clear regression. All requests ok (16/16,
+3/3).
+
+**Verdict: IMPROVES on the short case** — clear TTFT gain (-8.52%) plus a
+marginal-but-direction-consistent decode gain (+1.96%); long/replay neutral
+within noise. The PR claims decode cycle -2.4% on Q8_0 8-row drafted cycles
+(M3 Ultra, bit-identical); our short +1.96% on Q8_K_XL is close. Committed as
+`1910e383`.
