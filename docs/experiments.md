@@ -222,3 +222,31 @@ marginal-but-direction-consistent decode gain (+1.96%); long/replay neutral
 within noise. The PR claims decode cycle -2.4% on Q8_0 8-row drafted cycles
 (M3 Ultra, bit-identical); our short +1.96% on Q8_K_XL is close. Committed as
 `1910e383`.
+
+## PR #1459 — GDN-rows gate (marginal/mixed, not committed)
+
+Stacked on the tip after #1485. Applied CLEAN (`git apply --check` on
+`8abc065d`); change: `gdn.metal` (181 lines) + `gdn_primitives.h` +
+`gdn_decode.h` + `GDN.cpp` + a test. Built and bench ×2 on macstudio M3
+Ultra, `UD-Q8_K_XL`, port 10050, vs baseline medians.
+
+| case | baseline | #1459 | delta |
+|---|---|---|---|
+| short decode | 238.07 (SE ~7.4) | 240.12 (SE ~7.8) | +0.86% (within SE, direction-consistent) |
+| short TTFT | 153.38 ms | 142.85 ms | **-6.87%** (clear-ish) |
+| long prefill | 2,424 tok/s (2423.3/2424.6) | 2,435 tok/s (2437.0/2432.8) | +0.45% (marginal) |
+| long decode | 193.73 (213.6/173.9) | 201.46 (227.6/175.4) | +3.99% (noise-swamped, SE 15-18) |
+| long TTFT | 13,684 ms | 13,622 ms | -0.45% (marginal) |
+| replay decode | 200.68 (216.9/184.5) | 190.67 (199.4/181.9) | -4.99% (noise, possible slight regress) |
+| replay TTFT | 37.66 ms | 38.89 ms | +3.27% (slightly slower) |
+
+The PR's main claim is prefill fused-GPU time -1.4% on Qwen4-35B-A3B Q8_0
+(8192-token prompt, M3 Ultra; -1.0..-1.7% across 3 models, measured vs the
+same baseline 4250b866). Here long prefill is only +0.45% tok/s — the claim
+under-delivered. Short TTFT -6.87% is a clear-ish bonus and short decode
++0.86% is direction-consistent but within SE. Replay decode -4.99% with
+replay TTFT +3.27% points to a slight regression on the cached path, though
+the spread (SE 19-24) swamps it. Net: mixed/marginal — short TTFT gain,
+prefill under claim, replay slight regress. **Not committed**; the uncommitted
+changes were reverted and the tip stays at `8abc065d`. All requests ok
+(16/16, 3/3).
