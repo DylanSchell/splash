@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 # The options of `splash serve` the models of each family cannot use.
 UNUSABLE = {
     "Qwen3.8-27B": {
+        "--num-experts",
         "--expert-memory",
         "--expert-file-cache",
         "--ple-memory",
@@ -77,6 +78,7 @@ UNUSABLE = {
     },
     # The same, in a message to itself.
     "Muse-Glimmer-1.5-30B": {
+        "--num-experts",
         "--expert-memory",
         "--expert-file-cache",
         "--state-format",

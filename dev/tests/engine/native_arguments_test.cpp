@@ -54,6 +54,59 @@ private:
   test::TemporaryDirectory directory_{"splash-native-arguments"};
 };
 
+// A Qwen4-35B-A3B model directory, whose MLX config states `experts`
+// routed experts: 256 as released, or a pruned release's fewer.
+class Qwen4ModelDirectory final {
+public:
+  explicit Qwen4ModelDirectory(uint32_t experts = 256, bool gguf = false) {
+    for (const char *directory : {"target", "draft"})
+      std::filesystem::create_directory(path() / directory);
+    test::writeFile(path() / "model.json",
+                    R"({"version":1,"model":"Qwen/Qwen4-35B-A3B",)"
+                    R"("target_format":")"
+                    + std::string(gguf ? "gguf" : "mlx-affine") + R"(","vision_format":"none"})");
+    const std::filesystem::path configs = modelConfigs / "qwen4-35b-a3b";
+    const std::vector<uint8_t> bytes = test::readFile(configs / "mlx-config.json");
+    std::string config(bytes.begin(), bytes.end());
+    const std::string state = R"("num_experts": 256)";
+    const size_t at = config.find(state);
+    require(at != std::string::npos, "the Qwen4 config fixture states no routed expert count");
+    config.replace(at, state.size(), R"("num_experts": )" + std::to_string(experts));
+    test::writeFile(path() / "config.json", config);
+    std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
+  }
+
+  [[nodiscard]] const std::filesystem::path &path() const noexcept {
+    return directory_.path();
+  }
+
+private:
+  test::TemporaryDirectory directory_{"splash-native-arguments-qwen4"};
+};
+
+// An Inkling-2-Mini model directory: its biased sigmoid routing scales the
+// selected experts by 8 at its trained top 8, a scale of that count's own.
+class Inkling2ModelDirectory final {
+public:
+  Inkling2ModelDirectory() {
+    for (const char *directory : {"target", "draft"})
+      std::filesystem::create_directory(path() / directory);
+    test::writeFile(path() / "model.json",
+                    R"({"version":1,"model":"thinkingmachines/Inkling-2-Mini",)"
+                    R"("target_format":"mlx-affine","vision_format":"none"})");
+    const std::filesystem::path configs = modelConfigs / "inkling-2-mini";
+    std::filesystem::copy_file(configs / "config.json", path() / "config.json");
+    std::filesystem::copy_file(configs / "draft" / "config.json", path() / "draft" / "config.json");
+  }
+
+  [[nodiscard]] const std::filesystem::path &path() const noexcept {
+    return directory_.path();
+  }
+
+private:
+  test::TemporaryDirectory directory_{"splash-native-arguments-inkling2"};
+};
+
 // The whole command line, after the executable's name.
 NativeArguments parseCommand(const std::vector<std::string> &arguments) {
   std::vector<const char *> argv{"splash"};
@@ -63,9 +116,9 @@ NativeArguments parseCommand(const std::vector<std::string> &arguments) {
                                       argv.data());
 }
 
-// serve-native with the model directory and the arguments after it.
-NativeArguments parse(const ModelDirectory &model,
-                      const std::vector<std::string> &arguments) {
+// serve-native with a model directory and the arguments after it.
+template <class Directory>
+NativeArguments parse(const Directory &model, const std::vector<std::string> &arguments) {
   std::vector<std::string> command{"serve-native", model.path().string()};
   command.insert(command.end(), arguments.begin(), arguments.end());
   return parseCommand(command);
@@ -239,7 +292,7 @@ void testServerCommandLines(const char *path) {
            a.maximumVideoBytes == b.maximumVideoBytes && a.idleReleaseSeconds == b.idleReleaseSeconds &&
            a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
-           a.expertMemory == b.expertMemory && a.expertFileCache == b.expertFileCache &&
+           a.expertMemory == b.expertMemory && a.numExperts == b.numExperts && a.expertFileCache == b.expertFileCache &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
            a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
            a.weights == b.weights && a.lanes == b.lanes;
@@ -329,6 +382,49 @@ void testStreamedMemoryAndSpill() {
           "auto did not leave the stores to the planner");
   require(parse(model, {"auto", "auto", "--kv-spill", "always"}).resources.kvSpillAlways,
           "--kv-spill always was not read");
+}
+
+// --num-experts replaces the target's routed count each token uses, after
+// the model's own count is known: the trained count is not a bound, the
+// count the target serves is. A dense target refuses the option.
+void testNumExperts() {
+  const Qwen4ModelDirectory model;
+  const NativeArguments trained = parse(model, {"auto", "auto", "--num-experts", "16"});
+  const auto *layout = std::get_if<model::Qwen4ExpLayout>(&trained.model.target);
+  require(trained.numExperts == 16 && layout && layout->experts == 256 && layout->expertsPerToken == 16,
+          "--num-experts did not replace the Qwen4 target's routed count each token uses");
+  require(parse(model, {"auto", "auto", "--num-experts", "256"}).numExperts == 256,
+          "--num-experts refused the most experts a Qwen4 target serves");
+  const Qwen4ModelDirectory pruned{128, true};
+  require(parse(pruned, {"auto", "auto", "--num-experts", "128"}).numExperts == 128,
+          "--num-experts refused the most experts a pruned Qwen4 target serves");
+
+  // A routing scale of its trained top-k's own stays with that count: an
+  // override to the trained count changes nothing, another is refused.
+  const Inkling2ModelDirectory inkling;
+  const NativeArguments inklingTrained = parse(inkling, {"auto", "auto"});
+  const auto *inklingLayout = std::get_if<model::Inkling2LoopLayout>(&inklingTrained.model.target);
+  require(inklingLayout && inklingLayout->expertRoutedScale == 8.0F && inklingLayout->expertsPerToken == 8,
+          "the Inkling-2-Mini fixture does not scale its routing by 8 at its top 8");
+  require(parse(inkling, {"auto", "auto", "--num-experts", "8"}).numExperts == 8,
+          "--num-experts refused Inkling-2-Mini's trained top-k");
+
+  const ModelDirectory dense;
+  const auto refuses = [&](const std::filesystem::path &root, const std::string &experts,
+                           std::string_view expected) {
+    const std::vector<std::string> command{"serve-native", root.string(), "auto", "auto",
+                                           "--num-experts", experts};
+    rejects([&] { static_cast<void>(parseCommand(command)); }, expected,
+            "the engine read a --num-experts command line it must refuse");
+  };
+  refuses(model.path(), "257", "--num-experts 257 exceeds Qwen4-35B-A3B's 256 routed experts");
+  refuses(pruned.path(), "129", "--num-experts 129 exceeds Qwen4-35B-A3B's 128 routed experts");
+  refuses(inkling.path(), "16",
+          "--num-experts cannot change Inkling-2-Mini's routed count: its routing scales the selected experts by 8 "
+          "at its trained top-k of 8");
+  refuses(dense.path(), "8", "--num-experts applies only to a MoE target; Qwen3.8-27B has no routed experts");
+  for (const char *experts : {"0", "-1", "1.5", "", "auto"})
+    refuses(model.path(), experts, "--num-experts requires a positive integer");
 }
 
 // A command line the server never writes is refused with what is wrong.
@@ -501,6 +597,7 @@ int main(int argc, char **argv) {
     testVerifyRows();
     testPleFileCacheDefault();
     testStreamedMemoryAndSpill();
+    testNumExperts();
     testRefusals();
     testARelaunchKeepsItsFirstEnginesMaxContext();
     std::cout << "native arguments tests passed\n";

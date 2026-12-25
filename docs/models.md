@@ -305,6 +305,14 @@ Experts in BF16 or F16 whose values MXFP8 holds exactly load as MXFP8, at half t
 memory without loss; where they [stream](server.md#streamed-experts), the SSD still
 reads the 16-bit values.
 
+`--num-experts` is a different count: the routed experts each token uses at
+runtime, in place of the configuration's trained `num_experts_per_tok` (a
+GGUF's `expert_used_count`). It may be any positive count up to the served
+`num_experts`, the trained top-k included; the weights still hold every routed
+expert the file holds. A family whose routing scales the selected experts by a
+constant of its trained top-k (Inkling-2-Mini's `route_scale` of 8 at its top
+8) accepts only that trained count.
+
 **Family notes.**
 
 - Muse Glimmer: `meta-models/Muse-Glimmer-1.5-30B-GGUF:INT4-Q4_K` is its

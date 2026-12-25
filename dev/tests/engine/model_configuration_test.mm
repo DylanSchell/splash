@@ -1106,7 +1106,8 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
   // Whether the last check found weights --weights auto loads otherwise.
   std::optional<model::gguf::WeightModes> weights;
   const auto check = [&](std::string_view targetFormat, std::string_view visionFormat, std::string_view config,
-                         const std::optional<GgufHeaders> &headers, std::optional<std::string_view> draft) {
+                         const std::optional<GgufHeaders> &headers, std::optional<std::string_view> draft,
+                         std::optional<uint32_t> numExperts = {}) {
     // Each check's files in a directory of their own.
     const std::filesystem::path root = directory.path() / std::to_string(++checks);
     std::filesystem::create_directory(root);
@@ -1125,7 +1126,7 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
     if (draft) test::writeFile(draftConfig.emplace(root / "draft.json"), *draft);
     weights.reset();
     return std::string(model::inspectSourceConfiguration(targetFormat, visionFormat, root / "config.json",
-                                                         headerDirectory, draftConfig, &weights));
+                                                         headerDirectory, draftConfig, &weights, numExperts));
   };
   const SourceModel dense = mlxModel(fixtures, "qwen3.8-27b");
   const SourceModel moe = mlxModel(fixtures, "qwen3.6-35b-a3b");
@@ -1172,6 +1173,18 @@ void testConfigurationCheck(const std::filesystem::path &fixtures) {
           "a GGUF with a BF16 head was not found to load otherwise under --weights auto");
   require(check("mlx-affine", "none", moe.config, std::nullopt, std::nullopt) == "Qwen3.6-35B-A3B" && !weights,
           "a checkpoint's check named what --weights auto does to weights it did not read");
+  // --num-experts replaces the count each token uses after the family's and
+  // the file's expert counts are checked: the GGUF's expert_used_count still
+  // names its trained count, which the override need not match.
+  const SourceModel qwen4 =
+      mlxModel(fixtures, "qwen4-35b-a3b").with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+  const GgufHeaders qwen4Headers =
+      ggufHeaders(model::kQwen4_35BLayout).with(test_gguf::uint32Key("qwen4exp.expert_used_count", 16));
+  require(check("gguf", "none", qwen4.config, qwen4Headers, qwen4.draft, 8) == "Qwen4-35B-A3B",
+          "a --num-experts override did not let a Qwen4 GGUF's trained expert_used_count stand");
+  rejects([&] { static_cast<void>(check("gguf", "none", qwen4.config, qwen4Headers, qwen4.draft)); },
+          "expert_used_count 16 (expected 8)",
+          "a Qwen4 GGUF without --num-experts accepted another trained count");
   // A safetensors target with its shards' headers alone, as the installer
   // reads them before any download: an MLX Qwen3.8-27B 4-bit in groups of 64
   // (test::mlxTargetTensors), planned as every start plans its checkpoint,
