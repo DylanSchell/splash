@@ -129,6 +129,14 @@ nor in this fork (`DylanSchell/splash`): the optimized build is private, with
 no diff or commit available here. There is no work to integrate or benchmark;
 this is documented, not committed.
 
+Investigation (author `hugolee-wan`): the issue has no comments; the author
+has no splash fork (public repos: edr, mlx-engine, vnb-security-assistant),
+zero PRs into incoai/splash, and no gists. A global commit search for
+`379c82b` returns only unrelated repositories' coincidental SHA prefixes, none
+in any splash repo. The issue body's sole link is a benchmark-table image
+attachment. Conclusion: the optimized build is a private/local build with no
+public code location; nothing here can be integrated or benchmarked.
+
 ## Issue #1439 — `--verify-rows auto` forecast overshoot — no posted patch
 
 The issue carries benchmark notes on `--verify-rows auto` overshooting after
@@ -139,3 +147,11 @@ patch from the description would be new work, not the integration asked for.
 This is documented, not committed. The issue's own numbers (the shrink helping
 Qwen4 short prompts +2.4% and doing nothing or losing on the other two models)
 are noted for whoever picks it up.
+
+Investigation (author `botinate`): the issue has no comments; the author has a
+`splash` fork, but it last pushed 2026-11-16, predating Splash 1.9.1
+(4250b866, Dec 24), and holds no commits mentioning `VerifyBudget` or
+`forecast`. The author's two PRs into incoai/splash (#763, a response schema's
+first token without reasoning, closed; #628, prompt-lookup copyspec drafting,
+closed) are unrelated to this patch; no gists. Conclusion: the described patch
+was never posted publicly and no integrable code location exists.
