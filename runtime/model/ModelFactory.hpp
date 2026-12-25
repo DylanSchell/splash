@@ -44,10 +44,12 @@ enum class VerifyRows : uint8_t {
 };
 
 // How a model loads: a zero streamedTableBytes or expertMemoryBytes loads that part into memory; the expert store is
-// lent expertLentBytes besides, and always keeps expertFloorShare of the slots expertMemoryBytes hold.
+// lent expertLentBytes besides, and always keeps expertFloorShare of the slots expertMemoryBytes hold. `numExperts`
+// states the descriptor's --num-experts override, which lets a GGUF's expert_used_count name its trained count.
 struct ModelLoadOptions final {
   uint64_t streamedTableBytes = 0;
   TableFileCache tableFileCache = TableFileCache::Auto;
+  std::optional<uint32_t> numExperts;
   uint64_t expertMemoryBytes = 0;
   uint64_t expertLentBytes = 0;
   double expertFloorShare = 1.0;

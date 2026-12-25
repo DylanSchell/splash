@@ -200,6 +200,11 @@ OPTIONS = {
         },
         ("0", "bad", "-2G"),
     ),
+    "--num-experts": values(
+        "--num-experts",
+        {"1": 1, "8": 8, "256": 256},
+        ("0", "-1", "1.5", "bad", "auto"),
+    ),
     "--expert-file-cache": values(
         "--expert-file-cache",
         {"off": "off", "on": "on"},

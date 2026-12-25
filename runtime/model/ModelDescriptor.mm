@@ -22,6 +22,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -297,7 +298,7 @@ std::optional<SizeDifference> sizeDifference(NSDictionary *text, const Inkling2L
 
 // A GGUF's config is derived from its metadata, which the GGUF planner checks, so only its sizes are checked here.
 void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, TargetSource source,
-                        bool statesAttentionGate = true) {
+                        bool statesAttentionGate = true, std::optional<uint32_t> numExperts = {}) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
   if (source != TargetSource::Safetensors) return;
@@ -309,14 +310,16 @@ void validateTextConfig(NSDictionary *text, const QwenHybridLayout &target, Targ
                   {"linear_conv_kernel_dim", kGdnConvolutionTaps},
                   {"full_attention_interval", target.fullAttentionPeriod},
                   {"rms_norm_eps", target.rmsEpsilon}});
-  if (target.ffnKind == QwenFfnKind::SparseMoe)
+  if (target.ffnKind == QwenFfnKind::SparseMoe) {
     requireNumbers(text, name, "text config",
                    {{"num_experts", target.experts},
-                    {"num_experts_per_tok", target.expertsPerToken},
                     {"moe_intermediate_size", target.expertIntermediateSize},
                     {"shared_expert_intermediate_size",
                      target.sharedExpertSlices * target.expertIntermediateSize}});
-  else
+    // --num-experts replaces the count each token uses; the config still
+    // states the trained one, which need not match the override.
+    if (!numExperts) requireNumbers(text, name, "text config", {{"num_experts_per_tok", target.expertsPerToken}});
+  } else
     requireNumbers(text, name, "text config",
                    {{"intermediate_size", target.intermediateSize}});
   requireBooleans(text, "text config",
@@ -357,9 +360,10 @@ void requireWholes(NSArray *values, std::span<const uint32_t> expected, std::str
                               text(expected));
 }
 
-// Qwen4 configs leave attn_output_gate unstated.
-void validateTextConfig(NSDictionary *text, const Qwen4ExpLayout &target, TargetSource source) {
-  validateTextConfig(text, static_cast<const QwenHybridLayout &>(target), source, false);
+// Qwen4 configs leave attn_output_gate unstated; `numExperts` replaces the routed count each token uses.
+void validateTextConfig(NSDictionary *text, const Qwen4ExpLayout &target, TargetSource source, bool,
+                        std::optional<uint32_t> numExperts) {
+  validateTextConfig(text, static_cast<const QwenHybridLayout &>(target), source, false, numExperts);
   if (source != TargetSource::Safetensors) return;
   requireNumbers(text, sourceName(source), "text config",
                  {{"hc_count", target.hyperConnections},
@@ -389,16 +393,17 @@ std::vector<uint32_t> layersOf(uint64_t mask, uint32_t layers) {
   return result;
 }
 
-// Keys that only some configs state are checked where they are present.
-void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSource source) {
+// Keys that only some configs state are checked where they are present; `numExperts` replaces the routed count.
+void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSource source, bool,
+                        std::optional<uint32_t> numExperts) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
   requireNumbers(text, name, "text config",
                  {{"intermediate_size", target.intermediateSize},
                   {"moe_intermediate_size", target.expertIntermediateSize},
                   {"shared_expert_intermediate_size", target.sharedExpertSlices * target.expertIntermediateSize},
-                  {"num_experts_per_tok", target.expertsPerToken},
                   {"sliding_window", target.slidingWindow}});
+  if (!numExperts) requireNumbers(text, name, "text config", {{"num_experts_per_tok", target.expertsPerToken}});
   const bool sigmoid = target.moeRouter == ops::MoeRouter::SigmoidNormalized;
   requireEqual(requireString(text, @"router_score_function", "text config router_score_function"),
                sigmoid ? "sigmoid" : "softmax", name, "text config router_score_function");
@@ -424,14 +429,15 @@ void validateTextConfig(NSDictionary *text, const FlintLayout &target, TargetSou
 }
 
 // Keys that only some configs state are checked where present; the clip and the log-scaling alpha compare as F32.
-void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, TargetSource source) {
+void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, TargetSource source, bool,
+                        std::optional<uint32_t> numExperts) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
   requireNumbers(text, name, "text config",
                  {{"unpadded_vocab_size", target.vocabularyTokens},
                   {"sliding_window_size", target.slidingWindow},
-                  {"num_experts_per_tok", target.expertsPerToken},
                   {"intermediate_size", target.expertIntermediateSize}});
+  if (!numExperts) requireNumbers(text, name, "text config", {{"num_experts_per_tok", target.expertsPerToken}});
   std::vector<uint32_t> sliding;
   for (uint32_t layer = 0; layer < target.weightLayers; ++layer)
     if (target.slides(layer)) sliding.push_back(layer);
@@ -478,7 +484,8 @@ void validateTextConfig(NSDictionary *text, const Inkling2LoopLayout &target, Ta
 }
 
 // Keys that only some configs state are checked where present; epsilons and scales compare as F32, as in a GGUF.
-void validateTextConfig(NSDictionary *text, const MuseGlimmerLayout &target, TargetSource source) {
+void validateTextConfig(NSDictionary *text, const MuseGlimmerLayout &target, TargetSource source, bool,
+                        std::optional<uint32_t>) {
   const std::string_view name = sourceName(source);
   if (const auto difference = sizeDifference(text, target, source)) throw unsupportedModel(difference->difference);
   requireNumbers(text, name, "text config",
@@ -1158,7 +1165,7 @@ void validateVisionConfig(NSDictionary *vision, const ops::VisionLayout &layout,
 // A nil draft leaves the descriptor without one, and so not valid.
 ModelDescriptor describeSourceModel(std::string name, std::string_view targetFormat,
                                     std::string_view visionFormat, NSDictionary *config,
-                                    NSDictionary *draft) {
+                                    NSDictionary *draft, std::optional<uint32_t> numExperts = {}) {
   // A flat config holds the text model's keys at its top level.
   bool flat = false;
   forEachFamily([&](const auto &layout) {
@@ -1198,10 +1205,35 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   DFlashDraftLayout dflashLayout;
   std::vector<gguf::IntegerScheme> schemes;
   std::visit([&](auto &layout) {
-    validateTextConfig(text, layout, targetSource);
+    validateTextConfig(text, layout, targetSource, true, numExperts);
     if (targetSource == TargetSource::Safetensors) requireQuantization(config, schemes);
     if (targetSource == TargetSource::Gguf && layout.ffnKind == QwenFfnKind::SparseMoe)
       layout.experts = ggufRoutedExperts(text, layout);
+    if (numExperts) {
+      if (layout.ffnKind != QwenFfnKind::SparseMoe)
+        throw ExpertCountError("--num-experts applies only to a MoE target; " + std::string(layout.family) +
+                               " has no routed experts");
+      if (*numExperts > layout.experts)
+        throw ExpertCountError("--num-experts " + std::to_string(*numExperts) + " exceeds " +
+                               std::string(layout.family) + "'s " + std::to_string(layout.experts) +
+                               " routed experts");
+      // A routing scale of its trained top-k's own (Inkling-2-Mini scales the
+      // selected experts by 8 at its top 8) weighs those experts as a whole;
+      // another count would scale weights the model never trained to scale.
+      if (layout.expertRoutedScale != 1.0F && *numExperts != layout.expertsPerToken) {
+        std::ostringstream scale;
+        scale << layout.expertRoutedScale;
+        throw ExpertCountError("--num-experts cannot change " + std::string(layout.family) +
+                               "'s routed count: its routing scales the selected experts by " + scale.str() +
+                               " at its trained top-k of " + std::to_string(layout.expertsPerToken));
+      }
+      ops::MoeShape shape = layout.moeBlockShape();
+      shape.expertsPerToken = *numExperts;
+      if (!shape.valid())
+        throw ExpertCountError("--num-experts " + std::to_string(*numExperts) + " is not a routing " +
+                               std::string(layout.family) + " can run");
+      layout.expertsPerToken = *numExperts;
+    }
     if (draft && layout.draftChoosesMaskToken()) layout.maskToken = draftMaskToken(draft, layout);
     if (draft) dflashLayout = readDraftLayout(draft, layout);
   }, *target);
@@ -1487,7 +1519,7 @@ LoraAdapterLayout describeLoraAdapter(NSDictionary *config) {
 
 } // namespace
 
-ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
+ModelDescriptor inspectModelRoot(const std::filesystem::path &root, std::optional<uint32_t> numExperts) {
   @autoreleasepool {
     std::string sourceIdentity;
     NSDictionary *record = readObject(root / "model.json", "resolved model", &sourceIdentity);
@@ -1499,7 +1531,8 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
     if (!std::filesystem::exists(root / "draft"))
       throw std::invalid_argument("the model's root holds no draft/ for its DFlash2 draft");
     NSDictionary *draft = readObject(root / "draft" / "config.json", "draft config");
-    ModelDescriptor result = describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft);
+    ModelDescriptor result =
+        describeSourceModel(std::move(name), targetFormat, visionFormat, config, draft, numExperts);
     result.sourceIdentity = std::move(sourceIdentity);
     if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
     if (std::filesystem::exists(root / "lora")) {
@@ -1525,11 +1558,12 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
                                             const std::filesystem::path &config,
                                             const std::optional<std::filesystem::path> &targetHeaders,
                                             const std::optional<std::filesystem::path> &draft,
-                                            std::optional<gguf::WeightModes> *weights) {
+                                            std::optional<gguf::WeightModes> *weights,
+                                            std::optional<uint32_t> numExperts) {
   @autoreleasepool {
     NSDictionary *target = readObject(config, "upstream model config");
     NSDictionary *checkpoint = draft ? readObject(*draft, "draft config") : nil;
-    const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint);
+    const ModelDescriptor descriptor = describeSourceModel({}, targetFormat, visionFormat, target, checkpoint, numExperts);
     if (descriptor.targetSource == TargetSource::Gguf) {
       if (!targetHeaders) throw std::invalid_argument("a GGUF target is checked with its headers");
       const OpenGguf headers(findTargetGgufs(*targetHeaders), SourceContents::Headers);
@@ -1537,7 +1571,11 @@ std::string_view inspectSourceConfiguration(std::string_view targetFormat, std::
           [&](const auto &layout) {
             const GgufTargetPlan plan = ggufTargetPlan(layout);
             return gguf::weightModes(
-                [&](const gguf::PlanOptions &options) { return plan.images(headers.file(), options); },
+                [&](const gguf::PlanOptions &given) {
+                  gguf::PlanOptions options = given;
+                  options.ignoreExpertUsedCount = numExperts.has_value();
+                  return plan.images(headers.file(), options);
+                },
                 plan.layerImages + 2);
           },
           descriptor.target);

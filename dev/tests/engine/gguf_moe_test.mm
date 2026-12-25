@@ -1617,7 +1617,96 @@ int routingLoads(MetalBackend &backend) {
   return failures;
 }
 
-// A router of quantized native rows routes as the F32 values the token gather decodes from them, bit for bit.
+// A routing above every variant's trained top-k: the selected experts' weights
+// are the softmax of their scores, or each one's sigmoid over the sum of
+// theirs, at the count the command line gave -- not at the count the family was
+// trained with. Each case routes 8 rows at 16 of 32 experts: a gated shared
+// slice, Flint's two ungated shared slices, and a biased selection whose scale
+// of 8 belongs to its trained top 8 (the only compiled routing of a scale
+// above 1).
+int overriddenRouting(MetalBackend &backend) {
+  std::mt19937 rng(173);
+  constexpr uint32_t rows = 8, experts = 32, topK = 16;
+  int failures = 0;
+  for (const MoeShape shape : {MoeShape{.hiddenSize = kHidden,
+                                        .experts = experts,
+                                        .expertsPerToken = topK,
+                                        .expertIntermediateSize = kIntermediate,
+                                        .router = splash::ops::MoeRouter::Softmax,
+                                        .sharedSlices = 1,
+                                        .sharedGate = true},
+                               MoeShape{.hiddenSize = kHidden,
+                                        .experts = experts,
+                                        .expertsPerToken = topK,
+                                        .expertIntermediateSize = kIntermediate,
+                                        .router = splash::ops::MoeRouter::SigmoidNormalized,
+                                        .sharedSlices = 2,
+                                        .sharedGate = false},
+                               MoeShape{.hiddenSize = kHidden,
+                                        .experts = experts,
+                                        .expertsPerToken = topK,
+                                        .expertIntermediateSize = kIntermediate,
+                                        .router = splash::ops::MoeRouter::SigmoidNormalized,
+                                        .sharedSlices = 0,
+                                        .sharedGate = false,
+                                        .selectionBias = true,
+                                        .routedScale = 8.0f,
+                                        .gateSoftcap = 4,
+                                        .upSoftcap = 25}}) {
+    require(shape.valid(), "the overridden routing is not compiled");
+    const Tensor router = floating(backend, experts, kHidden, 0.05f, rng);
+    Tensor sharedGate;
+    if (shape.sharedGate) sharedGate = floating(backend, 1, kHidden, 0.05f, rng);
+    MetalBuffer bias;
+    if (shape.selectionBias) {
+      std::normal_distribution<float> spread(0.0f, 0.02f);
+      std::vector<float> values(experts);
+      for (float &value : values) value = spread(rng);
+      bias = upload(backend, values.data(), values.size() * sizeof(float), "overridden-routing-bias");
+    }
+    BlockMoeWeights weights;
+    weights.router = router.segment;
+    weights.sharedScalarGate = sharedGate.segment;
+    weights.selectionBias = bias;
+
+    const std::vector<float> input = activations(uint64_t{rows} * kHidden, rng);
+    const MetalBuffer scores =
+        zeros(backend, uint64_t{rows} * shape.routerWidth() * sizeof(float), "overridden-routing-scores");
+    const MetalBuffer selected =
+        zeros(backend, uint64_t{rows} * shape.routesPerToken() * sizeof(uint32_t), "overridden-routing-selected");
+    const MetalBuffer routing =
+        zeros(backend, uint64_t{rows} * shape.routesPerToken() * sizeof(float), "overridden-routing-weights");
+    CommandGraph graph;
+    MoE::addRoutes(graph, bfloatBuffer(backend, input, "overridden-routing-input"), router.segment,
+                   sharedGate.segment, bias, scores, selected, routing, rows, shape, MoeConfig{}.router);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+    const float *weightsOf = static_cast<const float *>(routing.contents());
+    for (uint32_t row = 0; row < rows; ++row) {
+      double total = 0;
+      for (uint32_t rank = 0; rank < topK; ++rank)
+        total += weightsOf[uint64_t{row} * shape.routesPerToken() + rank];
+      // The biased selection's scale belongs to its trained top 8; its routed
+      // weights still sum to it at every other count the kernel routes.
+      const double tolerance = 1e-4 * std::max(1.0, double(shape.routedScale));
+      if (std::fabs(total - shape.routedScale) > tolerance) {
+        printf("  routing %u of %u, row %u: weights sum to %g, not %g FAIL\n", topK, experts, row, total,
+               shape.routedScale);
+        ++failures;
+      }
+    }
+  }
+  printf("overridden routing: 16 of 32 experts at a gated shared slice, two ungated shared slices and a biased "
+         "selection of scale 8 sum to their routing's scale %s\n",
+         failures ? "FAIL" : "ok");
+  return failures;
+}
+
+// A router of a quantized format's native rows, as an MLX checkpoint's
+// quantized router loads, routes as the F32 values the token gather decodes
+// from them: the same experts, routing weights and outputs bit for bit, in
+// decode at one lane to a full batch and in prefill with the router on each float
+// tile.
 int nativeRouter(MetalBackend &backend) {
   std::mt19937 rng(157);
   const MoeShape shape = kShape;
@@ -2184,7 +2273,8 @@ int main(int argc, const char *argv[]) {
                                          floatSegments(backend, 64) + floatSegments(backend, 96) +
                                          floatOnlyChain(backend)
                                    : 0) +
-                           moe(backend) + routingLoads(backend) + (floats ? nativeRouter(backend) : 0) +
+                           moe(backend) + routingLoads(backend) + overriddenRouting(backend) +
+                           (floats ? nativeRouter(backend) : 0) +
                            laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
                            laneRowsRoute(backend, "lanes of 6/2/3 rows, 49 of no lane", 60, {{0, 6}, {6, 2}, {8, 3}}) +

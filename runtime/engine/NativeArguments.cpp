@@ -96,10 +96,13 @@ std::filesystem::path requireModelRoot(std::string_view argument) {
 }
 
 model::ModelDescriptor inspectModel(const std::filesystem::path &root,
-                                    const std::optional<std::filesystem::path> &loopAdapter) {
+                                    const std::optional<std::filesystem::path> &loopAdapter,
+                                    std::optional<uint32_t> numExperts) {
   try {
-    model::ModelDescriptor model = model::inspectModelRoot(root);
+    model::ModelDescriptor model = model::inspectModelRoot(root, numExperts);
     return loopAdapter ? model::withLoopAdapter(std::move(model), *loopAdapter) : model;
+  } catch (const model::ExpertCountError &error) {
+    throw UsageError(error.what());
   } catch (const std::exception &error) {
     throw ModelRootError(error.what());
   }
@@ -177,6 +180,9 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
                                                  : model::TableFileCache::Off;
     } else if (option == "--expert-memory") {
       resources.expertMemory = parseStreamedSetting(option, value);
+    } else if (option == "--num-experts") {
+      if (!parsePositive(value, resources.numExperts.emplace()))
+        throw UsageError("--num-experts requires a positive integer");
     } else if (option == "--expert-file-cache") {
       resources.expertFileCache = isFirst("on", "off");
     } else if (option == "--sparse-kv-memory") {
@@ -227,7 +233,7 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
   if (!resources.cacheRoot.empty() && !resources.persistentCache)
     throw UsageError("--cache-dir requires --persistent-cache on");
   resources.modelRoot = requireModelRoot(argv[2]);
-  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter);
+  model::ModelDescriptor inspected = inspectModel(resources.modelRoot, loopAdapter, resources.numExperts);
   result.maxContext = parseLimit<uint32_t>("MAX_CONTEXT", argv[3]);
   try {
     resources.model = model::servedFor(std::move(inspected), result.maxContext);

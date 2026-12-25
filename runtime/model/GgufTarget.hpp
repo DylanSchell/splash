@@ -40,7 +40,8 @@ public:
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                    const std::vector<std::filesystem::path> &paths, const GgufTargetPlan &plan,
                    SparseRowStoreOptions table = {}, ExpertStoreOptions experts = {},
-                   gguf::Float16Weights weights = gguf::Float16Weights::Published);
+                   gguf::Float16Weights weights = gguf::Float16Weights::Published,
+                   bool ignoreExpertUsedCount = false);
 
   // None when the table loads.
   [[nodiscard]] std::optional<StreamedTable> streamTable() const;
@@ -55,7 +56,7 @@ private:
   };
   GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images, std::shared_ptr<Planned> planned,
                    const GgufTargetPlan &plan, SparseRowStoreOptions table, ExpertStoreOptions experts,
-                   gguf::Float16Weights weights);
+                   gguf::Float16Weights weights, bool ignoreExpertUsedCount);
 
   std::shared_ptr<Planned> planned_;
 };

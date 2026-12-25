@@ -962,7 +962,8 @@ void requireFlintMetadata(MetadataCheck &check, const QwenTargetDimensions &g) {
 }
 
 // Throws GgufError naming every key that differs from the target's geometry.
-void requireMetadata(const GgufFile &file, std::string_view architecture, const QwenTargetDimensions &geometry) {
+void requireMetadata(const GgufFile &file, std::string_view architecture, const QwenTargetDimensions &geometry,
+                     const PlanOptions &options) {
   const GgufMetadata &metadata = file.metadata();
   const std::string arch(architecture);
   MetadataCheck check(file, architecture);
@@ -993,7 +994,9 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   else if (arch != "qwen35" && arch != "qwen35moe") throw GgufError("no GGUF family plans architecture " + arch);
   if (geometry.ffnKind == QwenFfnKind::SparseMoe) {
     check.expect("expert_count", geometry.experts);
-    check.expect("expert_used_count", geometry.expertsPerToken);
+    // An override routes another count than the file's trained one; the
+    // weights still hold every expert the file holds.
+    if (!options.ignoreExpertUsedCount) check.expect("expert_used_count", geometry.expertsPerToken);
     check.expect("expert_feed_forward_length", geometry.expertIntermediateSize);
     check.expect("expert_shared_feed_forward_length",
                  uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
@@ -1044,7 +1047,7 @@ void MetadataCheck::finish() const {
 
 std::vector<Image> planImages(const GgufFile &file, std::string_view architecture,
                               const QwenTargetDimensions &geometry, PlanOptions options) {
-  requireMetadata(file, architecture, geometry);
+  requireMetadata(file, architecture, geometry, options);
   std::vector<Image> images = targetImages(
       file, geometry, geometry.layers, options,
       [&](Builder &b, uint32_t index) {

@@ -943,6 +943,14 @@ dimension is the family's, and every start's planner holds the header's
 without it, which an earlier release derived, states the family's; an MLX
 target's count must be the family's.
 
+`--num-experts` is a different count: the routed experts each token uses at
+runtime, in place of the configuration's trained `num_experts_per_tok` (a
+GGUF's `expert_used_count`). It may be any positive count up to the served
+`num_experts`, the trained top-k included; the weights still hold every routed
+expert the file holds. A family whose routing scales the selected experts by a
+constant of its trained top-k (Inkling-2-Mini's `route_scale` of 8 at its top
+8) accepts only that trained count.
+
 llama.cpp's NVFP4 (type 40, as in `cdiamond/Qwen3.8-27B-iMatrix-NVFP4-MTP-GGUF`)
 is `block_nvfp4`: 64 elements, a UE4M3 scale per 16 (an E4M3 byte whose bit 7
 llama.cpp ignores, reading 0x7F as 0) and E2M1 codes, beside an optional F32

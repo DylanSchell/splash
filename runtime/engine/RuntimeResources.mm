@@ -667,11 +667,13 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
   files.weights = model::streamableWeights(config.modelRoot, config.model,
                                            {.streamExperts = true,
                                             .streamTable = config.pleMemory.mode != StreamedSetting::Mode::Off,
+                                            .ignoreExpertUsedCount = config.numExperts.has_value(),
                                             .weights = config.weights});
   // A table that may stream goes through its smallest row cache here.
   files.target = model::plannedTarget(
       backend, config.modelRoot, config.model,
       {.streamedTableBytes = files.weights.tableBytes ? files.weights.tableMinimumBytes : 0,
+       .numExperts = config.numExperts,
        .readers = readers,
        .weights = config.weights,
        .verifyRows = config.verifyRows,
@@ -908,6 +910,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                          "loads with the weights");
     reportIgnoredSetting("--expert-memory", config.expertMemory, files.weights.expertBytes, config.model.name,
                          "routed experts", "load with their layers");
+    if (config.numExperts)
+      logLine(config.model.name, " uses ", *config.numExperts, " of ",
+              std::visit([](const auto &layout) { return layout.experts; }, config.model.target),
+              " routed experts per token (--num-experts).");
     inputs = inputsOf(config.lanes);
     if (config.maximumMemoryBytes > inputs.hardBudgetBytes)
       logLine("--max-memory capped: its ", gibibytes(config.maximumMemoryBytes),
@@ -967,6 +973,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     loaded = model::loadModel(*backend, config.modelRoot, config.model,
                               {.streamedTableBytes = stores.tableBytes,
                                .tableFileCache = config.pleFileCache,
+                               .numExperts = config.numExperts,
                                .expertMemoryBytes = stores.expertBytes,
                                .expertLentBytes = stores.expertLentBytes,
                                .expertFloorShare = stores.expertFloorShare,

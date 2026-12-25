@@ -124,6 +124,9 @@ struct RuntimeResourcesConfig {
   model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // Streams the routed experts through a store of a fixed size, or loads them; ignored for a dense target.
   StreamedSetting expertMemory;
+  // --num-experts: the routed experts each token uses, in place of the model's
+  // configuration; the inspected model already holds it.
+  std::optional<uint32_t> numExperts;
   // Allows cached reads of streamed experts during decode.
   bool expertFileCache = false;
   // The target size of the hot block cache for spilled KV; none keeps its floor.

@@ -18,6 +18,7 @@
 #include <map>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -25,6 +26,13 @@
 #include <vector>
 
 namespace splash::model {
+
+// A --num-experts count a target cannot serve: a target without routed
+// experts, or a count above the number of routed experts it serves.
+class ExpertCountError final : public std::invalid_argument {
+public:
+  using std::invalid_argument::invalid_argument;
+};
 
 using TargetLayout = std::variant<Qwen3_8Layout, Qwen3_6MoeLayout, Qwen4ExpLayout, FlintLayout, Inkling2LoopLayout,
                                   MuseGlimmerLayout>;
@@ -107,8 +115,10 @@ struct ModelDescriptor final {
                                                   ops::VisionLayout vision,
                                                   TargetSource targetSource,
                                                   VisionSource visionSource);
-[[nodiscard]] ModelDescriptor
-inspectModelRoot(const std::filesystem::path &root);
+// MODEL_DIRECTORY, as its model.json and configs describe it before its weights load; `numExperts`,
+// when set, replaces the target's routed count each token uses.
+[[nodiscard]] ModelDescriptor inspectModelRoot(const std::filesystem::path &root,
+                                               std::optional<uint32_t> numExperts = {});
 // Throws std::invalid_argument naming every adapter_config.json key Splash does not apply.
 [[nodiscard]] LoraAdapterLayout loraAdapterLayout(const std::filesystem::path &directory);
 // `model` for a context of `contextTokens` (zero for auto), with YaRN past its native window.
@@ -135,13 +145,15 @@ struct FamilyFacts final {
 [[nodiscard]] std::vector<FamilyFacts> familyFacts();
 
 // The model-check command, run before any weight download: returns the family, or throws as a start
-// would. *weights stays unset without targetHeaders, the target's files or headers.
+// would. *weights stays unset without targetHeaders, the target's files or headers. `numExperts`
+// applies the override a start's --num-experts gives.
 [[nodiscard]] std::string_view
 inspectSourceConfiguration(std::string_view targetFormat, std::string_view visionFormat,
                            const std::filesystem::path &config,
                            const std::optional<std::filesystem::path> &targetHeaders,
                            const std::optional<std::filesystem::path> &draft,
-                           std::optional<gguf::WeightModes> *weights = nullptr);
+                           std::optional<gguf::WeightModes> *weights = nullptr,
+                           std::optional<uint32_t> numExperts = {});
 
 // The vision-check command. Only whole files, not headers, show a weight that is not exactly a BF16.
 void checkVisionSource(std::string_view targetFormat, std::string_view visionFormat,

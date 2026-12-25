@@ -286,6 +286,20 @@ def parse_concurrent_requests(value):
     return _whole(value, 1, MAX_CONCURRENT_REQUESTS, wanted)
 
 
+def parse_num_experts(value):
+    """A positive number of routed experts a token uses. The engine checks
+    the model's own count, which a pruned release states in its config."""
+    try:
+        experts = int(value)
+    except ValueError:
+        experts = 0
+    if experts < 1:
+        raise argparse.ArgumentTypeError(
+            "must be a positive number of experts such as 8"
+        )
+    return experts
+
+
 def parse_decode_share(value):
     try:
         share = float(value)
@@ -592,6 +606,22 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--ple-file-cache"),
         needs="ple_table",
+    ),
+    ServeOption(
+        "--num-experts",
+        "memory",
+        dict(
+            type=parse_num_experts,
+            default=None,
+            metavar="N",
+            help="routed experts each token uses, in place of the model's "
+            "configuration: a positive count up to the model's routed experts, "
+            "which a pruned release states; above its trained top-k is allowed "
+            "but changes answers, and a routing scale of a trained top-k's own "
+            "accepts only that count (default: the model's)",
+        ),
+        engine=EngineArgument("--num-experts"),
+        needs="experts",
     ),
     ServeOption(
         "--expert-memory",
