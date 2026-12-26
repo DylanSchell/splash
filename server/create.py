@@ -27,6 +27,7 @@ from .errors import APIError
 from .frontend import Frontend
 from .generation_jobs import GenerationJobs, end
 from .latency import LatencyMetrics
+from .serve_options import parse_generation_adapters
 from .server import ROUTES, FrontendServer, Route
 
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -138,7 +139,8 @@ def get_page(exchange):
 
 def get_models(exchange):
     """The models of the API, and of each other one that in int8, all with what is to
-    be downloaded for them."""
+    be downloaded for them; and the .safetensors LoRAs of the folder the server names
+    in a request's adapter field, by file name."""
     here = dialects.generation.models()
     titles = {model.title for model in here}
     others = [
@@ -146,7 +148,21 @@ def get_models(exchange):
         for model in generation_models.MODELS
         if model.quantized and model.title not in titles
     ]
-    exchange.send_json(200, {"data": [_offered(model) for model in here + others]})
+    jobs = getattr(exchange, "generation_jobs", None)
+    server = getattr(exchange, "server", None)
+    page_model = getattr(server, "page_model", None)
+    if not isinstance(page_model, str):
+        page_model = None
+    exchange.send_json(
+        200,
+        {
+            "data": [_offered(model) for model in here + others],
+            "adapters": dialects.generation.adapter_names(
+                getattr(jobs, "adapters", None)
+            ),
+            "model": page_model,
+        },
+    )
 
 
 def _offered(model):
@@ -214,6 +230,14 @@ def main(argv=None):
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model")
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument(
+        "--generation-adapters",
+        type=parse_generation_adapters,
+        default=None,
+        metavar="DIRECTORY",
+        help="the .safetensors LoRAs a request for an image or a video may "
+        "name, by file name",
+    )
     args = parser.parse_args(argv)
     for number in STOP_SIGNALS:
         signal.signal(number, _interrupt)
@@ -226,7 +250,8 @@ def main(argv=None):
         except OSError as error:
             print_status(f"Error · cannot serve the page: {error}", error=True)
             return 1
-        server.generation_jobs = GenerationJobs(lambda: None)
+        server.page_model = args.model
+        server.generation_jobs = GenerationJobs(lambda: None, args.generation_adapters)
         names = ", ".join(model.name for model in dialects.generation.models())
         print_line(
             f"Models: {names}"

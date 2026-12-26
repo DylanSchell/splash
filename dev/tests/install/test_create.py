@@ -141,6 +141,20 @@ class CreateTests(unittest.TestCase):
         port = json.loads((self.runtime / "create.lock").read_text())["port"]
         self.assertGreater(port, self.port)
 
+    def test_generation_adapters_are_a_folder_of_the_launcher(self):
+        adapters = self.root / "loras"
+        adapters.mkdir()
+        program, _ = self.serving(
+            "--no-browser", "--generation-adapters", str(adapters)
+        )
+        program.send_signal(signal.SIGINT)
+        self.assertEqual(program.wait(timeout=30), 0)
+        status, said = self.ended(
+            "--no-browser", "--generation-adapters", str(self.root / "missing")
+        )
+        self.assertEqual(status, 2)
+        self.assertIn("no such directory", said)
+
     def test_one_that_does_not_answer_yet_is_being_opened(self):
         with (self.runtime / "create.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

@@ -537,6 +537,14 @@ def _arguments(job, option, text):
     return [f"{option}={text}"]
 
 
+def adapter_names(folder):
+    """The .safetensors LoRAs that a request may name in folder, by file name, in
+    order; none of no folder."""
+    if folder is None:
+        return []
+    return sorted(path.name for path in folder.glob("*.safetensors"))
+
+
 def _adapter(folder, text):
     """The path of the adapter that text names in the folder, with the strength it
     gives, if any: NAME or NAME=STRENGTH."""
@@ -545,7 +553,7 @@ def _adapter(folder, text):
             400,
             "this server has no adapters: start it with --generation-adapters FOLDER",
         )
-    names = sorted(path.name for path in folder.glob("*.safetensors"))
+    names = adapter_names(folder)
     if not names:
         raise APIError(
             400, "the folder of --generation-adapters holds no .safetensors file"

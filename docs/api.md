@@ -559,6 +559,121 @@ its longest side, which keeps every shape within the limit:
 pdftoppm -png -scale-to 8192 drawing.pdf page
 ```
 
+## Images and videos
+
+A server started with `--generation` also makes images and videos, and so does
+[`splash create`](generate.md#on-a-page), with the models of
+[`splash generate`](generate.md) that are installed. A request never
+downloads one: `splash generate` installs a model with its first use, or the app
+on its Server page, and the server takes it from then on. So it is with what a
+number of [steps](generate.md#steps) needs beside its model. `/v1/models` lists
+them after the chat model, with `output_modalities` `["image"]` or `["video"]`, and
+with what a request may ask of each in `generation`, a field of Splash's own:
+
+| In `generation` | |
+| --- | --- |
+| `title`, `weights` | What the model is called, and `INT8` or `BF16` |
+| `steps` | The numbers of steps, the default first, each with whether what it needs is `installed`; empty of a model whose file alone says how many |
+| `size`, `max_pixels` | The default size, and the most pixels it makes |
+| `picture` | The `field` that takes a picture, and whether it is `required`; `null` of a model that takes none |
+| `license` | Its `url`, a `notice` of what it allows, and whether it `limits_use` |
+
+```python
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="none")
+image = client.images.generate(prompt="a red fox in snow", size="1024x1024")
+video = client.videos.create_and_poll(
+    prompt="She turns and laughs.",
+    input_reference=Path("photo.heic"),
+    size="480x832",
+    seconds="5",
+    extra_body={"seed": 7},
+)
+client.videos.download_content(video.id).write_to_file("laugh.mp4")
+```
+
+The server runs `splash generate` for each, so its [options](generate.md#options)
+say what a field takes and what it is when left out, and its limits hold here:
+
+| Field | Of | Meaning |
+| --- | --- | --- |
+| `prompt` | all | Required, at most 32,000 characters |
+| `model` | all | An installed model that makes what the path makes. Left out, the first in the [table](generate.md) that is installed and takes what is given, and one [in 16 bits](generate.md#16-bit-weights) only where none in int8 does |
+| `size` | all | `WIDTHxHEIGHT`; `auto` is the default size |
+| `seed` | all | The answer names the one used |
+| `adapter` | all | A LoRA by its file's name in the folder of `--generation-adapters` (of `splash serve --generation` or `splash create`), `NAME` or `NAME=STRENGTH`, or a list of them |
+| `image` | edits | The images to edit, one or several, required. In JSON also `images`, as OpenAI has it |
+| `input_reference`, `first_frame` | videos | The image the video starts from |
+| `last_frame` | videos | The image it ends on |
+| `reference` | videos | Images, videos and sounds to make it from, one or several ([references](generate.md#references)) |
+| `seconds` | videos | How long it lasts |
+| `steps` | all | In how many [steps](generate.md#steps) to make it, of those its model has |
+| `fast_decoder` | videos | `true` for the [fast decoder](generate.md#the-fast-decoder) |
+| `no_snapback` | edits | `true` to keep all pixels of an edit by Ideogram as the model made them ([Edits by Ideogram](generate.md#edits-by-ideogram)) |
+| `attention_activations` | all | `int8` or `bf16`, in place of [what the model attends in](generate.md#what-attention-computes-in) |
+| `sparse_attention` | videos | `true` for [sparse attention](generate.md#sparse-attention) |
+| `disable_ane` | all | `true` to compute on the GPU alone, with which [the same seed](generate.md#the-same-seed) always gives the same output |
+
+The body is JSON, or a form (`multipart/form-data`), which holds files as they
+are, and a field of several once for each, as `image` or `image[]`. A form has at
+most 64 parts in all, and a field in JSON at most 64 values. In JSON a file is a
+base64 `data:` URL, or an object with that as its `image_url`. A path or another
+URL is refused. A video and a sound are decoded in a process of the engine binary
+of their own, sandboxed as a chat's video is, with the system's sound decoders for
+a sound, and with at most 2 GiB.
+
+Of OpenAI's other fields, `n`, `quality`, `output_format`, `response_format` and
+`partial_images` may only ask for what there is: one PNG, whole, as `b64_json`.
+`background` may only be `auto`, as the prompt is what asks for a
+[transparent](generate.md#transparent-images) one. `user`, `safety_identifier`
+and `moderation` have no effect, and any other field is refused.
+
+By its license Ideogram's model may serve others through this server only without
+commerce, and on the conditions of the license's section 3. A commercial service that
+gives others the model, as this API would, takes an agreement with Ideogram.
+
+An image's request is answered once it is made, with its `model`, `size` and
+`seed` beside `data`. A client that leaves, or a `timeout` that passes, cancels
+it. With `stream` true it is answered with server-sent events: OpenAI's
+`image_generation.completed`, or `image_edit.completed` of an edit, with the image as
+`b64_json` beside its `model`, `size` and `seed` and the seconds it was `made_in`,
+without the wait for others, or an `error`; and before that
+`image_generation.progress`, or `image_edit.progress`, which are Splash's own. One
+comes as soon as anything in it changes, and at least every 2 seconds:
+
+```
+event: image_generation.progress
+data: {"type":"image_generation.progress","status":"in_progress","progress":31,"stage":"denoise","step":3,"steps":8}
+```
+
+`status` is `queued` or `in_progress`, `progress` a percentage, and `stage` `read`,
+`text`, `denoise`, `decode` or `write`, as `splash generate --json` names them, or
+`null` before the first. `step` is the one of the `steps` that is being computed, and
+`null` in any other stage; both are `null` of a model whose file alone says how many
+there are.
+
+`POST /v1/videos` answers at once with a job, whose `status` goes from
+`queued` through `in_progress`, with a `progress` in percent and with the `stage`,
+`step` and `steps` of an image's events, to `completed`, with the seconds it was
+`made_in`, or `failed`, with an `error`. With `stream` true, which OpenAI has not here,
+it answers with events that each hold the job as it then is, `video.progress` and at
+the end `video.completed` or an `error`, and the job ends with its request, as an
+image's does: a client that leaves before cancels it. The video is at `/v1/videos/{id}/content`, and before
+that is there the path answers 409 `video_not_ready`. A `DELETE` stops the job
+or removes the video. The list has the newest first, 20 a page unless `limit`
+says otherwise.
+
+One is made at a time, in the order they were asked for, and at most 16 wait;
+further ones get 503 `generation_overloaded`. The last 32 videos that ended
+stay, until the server stops: they are in a temporary folder that goes with it,
+so download the ones to keep. A stop ends what waits or is made at once, not
+after `--shutdown-timeout`.
+
+Before each, the chat model gives its memory back as with
+`POST /v1/memory/release`, unless it is answering, and the next request to it
+loads it again: Qwen4-35B-A3B in 4 bits in 3.6 seconds on an M5 Pro. Both can
+run at once and share the GPU, which slows them both.
+
+
 ## Responses state
 
 With `store` true, the default, a response and its history are kept in the
