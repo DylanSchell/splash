@@ -151,6 +151,8 @@ std::filesystem::path executablePath() {
   return std::filesystem::canonical(path.c_str());
 }
 
+std::filesystem::path metallibPath() { return executablePath().parent_path() / "splash.metallib"; }
+
 // Empty without a home directory.
 std::filesystem::path splashCaches() {
   const char *home = std::getenv("HOME");
@@ -161,8 +163,7 @@ std::filesystem::path splashCaches() {
 engine::RuntimeBootstrapConfig
 bootstrapConfig(const engine::NativeArguments &arguments) {
   engine::RuntimeBootstrapConfig config{.resources = arguments.resources};
-  config.resources.metallibPath =
-      executablePath().parent_path() / "splash.metallib";
+  config.resources.metallibPath = metallibPath();
   config.resources.buildId = SPLASH_BUILD_ID;
   if (const std::filesystem::path caches = splashCaches();
       config.resources.cacheRoot.empty() && !caches.empty())

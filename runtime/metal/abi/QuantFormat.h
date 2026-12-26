@@ -117,6 +117,12 @@
 // The same for BF16's and F16's forms of 64-element blocks.
 #define QUANT_BF1664_TYPE 0x42463634u
 #define QUANT_F1664_TYPE 0x46313634u
+// Byte offsets in NVFP4's native block (its scales at 0) and FP8's (its g at 0,
+// as FP8_128's).
+#define QUANT_NVFP4_G 16u
+#define QUANT_NVFP4_CODES 20u
+#define QUANT_NVFP464_G 4u
+#define QUANT_NVFP464_CODES 8u
 // Where a native FP8 block's values start, after g.
 #define QUANT_FP8_VALUES 4u
 

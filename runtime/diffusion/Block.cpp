@@ -287,13 +287,14 @@ void Block::addUpdates(metal::CommandGraph &graph, const BlockWeights &weights, 
       addUnitAttention(graph, rows.plan, heads, attended_, s.queryHeads);
     } else {
       const uint32_t headStride = heads.headRows * s.headSize;
-      ops::DenseAttention::add(graph,
-                               {{heads.queries, headStride, s.headSize},
-                                {heads.keys, headStride, s.headSize},
-                                {heads.values, headStride, s.headSize},
-                                {attended_, s.headSize, s.queryHeads * s.headSize}},
-                               s.queryHeads, s.headSize, run.rows, 1.0f / std::sqrt(static_cast<float>(s.headSize)),
-                               {rows.ends, s.queryHeads / s.keyHeads});
+      const ops::DenseAttention dense(backend_->capabilities());
+      dense.add(graph,
+                {{heads.queries, headStride, s.headSize},
+                 {heads.keys, headStride, s.headSize},
+                 {heads.values, headStride, s.headSize},
+                 {attended_, s.headSize, s.queryHeads * s.headSize}},
+                s.queryHeads, s.headSize, run.rows, 1.0f / std::sqrt(static_cast<float>(s.headSize)),
+                {rows.ends, s.queryHeads / s.keyHeads});
     }
   };
   const auto attentionHalf = [&](const BlockRows &run) { return Modulation{modulation, run.classes, 0}; };
