@@ -654,12 +654,13 @@ from them.
 ### Target attention
 
 Attention runs once a layer for all sequences of a command: one projection for
-queries and keys, then a split and a reduce. The projection also stores each
-row's key and value in its page slot, through the sequence's page table, so
-attention reads all K/V, the command's own included, from the pages. The kernels
-are compiled for the page formats and for the geometries in
-`kCompiledAttention`; a layer's variant says whether its queries are rotated and
-whether it reads a sliding window.
+queries and keys, then a split and a reduce. The projection packs four heads per
+threadgroup (one 32-lane simdgroup per head, barrier-free). Its K-head
+simdgroups also store each row's key and value in its page slot, through the
+sequence's page table, so attention reads all K/V, the command's own included,
+from the pages. The kernels are compiled for the page formats and for the
+geometries in `kCompiledAttention`; a layer's variant says whether its queries
+are rotated and whether it reads a sliding window.
 
 On Apple10 and Apple11 a prompt runs in parts of 32 rows, each row for the query
 heads of one KV head (`kernels/common/chunk_attention_tile.h`). Each simdgroup
