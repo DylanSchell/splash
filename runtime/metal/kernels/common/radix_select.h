@@ -40,12 +40,10 @@ template <uint Threads, uint Bits = kRadixBits, class Scratch>
 inline void radix_threshold(threadgroup Scratch &x, uint bins, uint wanted, uint tid, uint lane, uint sg) {
   constexpr uint kRun = (1u << Bits) < Threads ? 1u : (1u << Bits) / Threads;
   static_assert(kRun == 1 || (1u << Bits) % Threads == 0, "the threads share the bins out evenly");
-  uint run[kRun];
   uint local = 0;
   for (uint j = 0; j < kRun; ++j) {
     const uint below = tid * kRun + j;
-    run[j] = below < bins ? atomic_load_explicit(&x.histogram[bins - 1 - below], memory_order_relaxed) : 0u;
-    local += run[j];
+    if (below < bins) local += atomic_load_explicit(&x.histogram[bins - 1 - below], memory_order_relaxed);
   }
   const uint inclusive = simd_prefix_inclusive_sum(local);
   if (lane == 31) x.simd_counts[sg] = inclusive;
@@ -53,11 +51,13 @@ inline void radix_threshold(threadgroup Scratch &x, uint bins, uint wanted, uint
   uint above = inclusive - local + radix_offset<Threads>(x.simd_counts, lane, sg);
   if (above < wanted && above + local >= wanted)
     for (uint j = 0; j < kRun; ++j) {
-      if (above + run[j] >= wanted) {
-        x.threshold = {bins - 1 - (tid * kRun + j), wanted - above, run[j] == wanted - above, run[j]};
+      const uint below = tid * kRun + j;
+      const uint cnt = below < bins ? atomic_load_explicit(&x.histogram[bins - 1 - below], memory_order_relaxed) : 0u;
+      if (above + cnt >= wanted) {
+        x.threshold = {bins - 1 - below, wanted - above, cnt == wanted - above, cnt};
         break;
       }
-      above += run[j];
+      above += cnt;
     }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
@@ -65,9 +65,10 @@ inline void radix_threshold(threadgroup Scratch &x, uint bins, uint wanted, uint
 // A key is a score's bits or, with Ties, 0x7fffffff less the column, so that the earliest of equal scores wins. A pass
 // takes Bits of them.
 template <uint Threads, bool Ties, uint Bits = Threads >= 1024u ? 10u : 8u, typename Candidates, class Scratch>
-inline void radix_candidate_passes(Candidates candidates, uint count, int high, uint equal, uint equal_mask,
-                                   thread uint &prefix, thread uint &prefix_mask, thread uint &wanted, thread bool &all,
-                                   threadgroup Scratch &x, uint tid, uint lane, uint sg) {
+__attribute__((always_inline)) inline void radix_candidate_passes(
+    Candidates candidates, uint count, int high, uint equal, uint equal_mask, thread uint &prefix,
+    thread uint &prefix_mask, thread uint &wanted, thread bool &all, threadgroup Scratch &x, uint tid, uint lane,
+    uint sg) {
   for (; high >= 0 && !all; high -= int(Bits)) {
     const uint width = min(Bits, uint(high) + 1), shift = uint(high) + 1 - width;
     const uint bins = 1u << width;
@@ -132,6 +133,9 @@ inline void radix_select_row(Scores s, uint columns, uint words, device uint *bi
   }
   for (uint i = tid; i < kBins; i += Threads) atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  // Zero candidate_count after the entry barrier so callers that read it before entering cannot race with
+  // tid == 0, while still needing no extra barrier after threshold.
+  if (tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
   constexpr uint kShift0 = 31 - kRadixBits;
   for (uint b = tid; b < columns; b += Threads)
     atomic_fetch_add_explicit(&x.histogram[(radix_bits(s, b) >> kShift0) & (kBins - 1)], 1u, memory_order_relaxed);
@@ -145,8 +149,6 @@ inline void radix_select_row(Scores s, uint columns, uint words, device uint *bi
   bool all = threshold.all != 0;
   // The first bin fits: write the bitmap in one read, and gather that bin's scores for the later passes.
   if (all || threshold.count <= kRadixCandidates) {
-    if (!all && tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint per = (words + kSimdgroups - 1) / kSimdgroups;
     const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
     for (uint w = w0; w < w1; ++w) {
@@ -157,8 +159,16 @@ inline void radix_select_row(Scores s, uint columns, uint words, device uint *bi
       uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
       if (w == columns / 32) word |= 1u << (columns % 32);
       if (lane == 0) bits[w] = word;
-      if (!all && b < columns && top == bin0)
-        x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = uint2(v, b);
+      if (!all) {
+        const bool eq = b < columns && top == bin0;
+        const uint eq_mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(eq)));
+        if (eq_mask) {
+          uint base = 0;
+          if (lane == 0) base = atomic_fetch_add_explicit(&x.candidate_count, popcount(eq_mask), memory_order_relaxed);
+          base = simd_broadcast_first(base);
+          if (eq) x.candidates[base + popcount(eq_mask & ((1u << lane) - 1u))] = uint2(v, b);
+        }
+      }
     }
     if (all) return;
     threadgroup_barrier(mem_flags::mem_threadgroup);
