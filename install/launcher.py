@@ -730,6 +730,8 @@ def open_create(args):
         command.append(f"--port={port}")
         if args.model:
             command.append(f"--model={args.model}")
+        if args.generation_adapters:
+            command.append(f"--generation-adapters={args.generation_adapters}")
         if args.no_browser:
             command.append("--no-browser")
         _become(command, dict(os.environ, PYTHONPATH=str(ROOT)))
@@ -1014,6 +1016,14 @@ def parse_args(argv=None):
     _add_port(create, f"its port (default: {CREATE_PORT}, or the next free one)")
     create.add_argument(
         "--model", metavar="ID", help="the model that the page begins with"
+    )
+    create.add_argument(
+        "--generation-adapters",
+        type=serve_options.parse_generation_adapters,
+        default=None,
+        metavar="DIRECTORY",
+        help="the .safetensors LoRAs a request for an image or a video may "
+        "name, by file name",
     )
     create.add_argument(
         "--no-browser",

@@ -91,6 +91,13 @@
   textarea { display: block; width: 100%; line-height: 23px; min-height: 35px; max-height: 180px; padding: 6px 0; resize: none; border: 0; outline: 0; background: transparent }
   textarea::placeholder { color: var(--muted) }
   .toolbar { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 4px }
+  /* The LoRAs of the server's folder, when it was given one with --generation-adapters. */
+  #loras { display: flex; flex: none; flex-wrap: wrap; gap: 4px; padding: 4px 6px 0 }
+  .lora { display: inline-flex; align-items: center; gap: 5px; padding: 2px 7px 2px 4px; border: 1px solid var(--border); border-radius: 11px; color: var(--muted); font-size: 12px; line-height: 22px }
+  .lora:hover, .lora:focus-within { color: var(--text) }
+  .lora input[type=checkbox] { width: 13px; height: 13px; margin: 0; accent-color: currentColor }
+  .lora input[type=number] { width: 3.4em; padding: 0 3px; border: 1px solid var(--border); border-radius: 6px; outline: 0; background: transparent; color: inherit; font: inherit; text-align: right }
+  .lora input[type=number]:disabled { opacity: .4 }
   #attach { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border-radius: 50%; color: var(--muted) }
   #attach:hover { color: var(--text); background: var(--hover) }
   .choice { position: relative; padding: 5px 8px; border-radius: 10px; color: var(--muted); font-size: 13px; line-height: 24px }
@@ -103,7 +110,7 @@
   #license { flex: none; padding: 5px 8px 2px; color: var(--muted); font-size: 12px; line-height: 1.5 }
 
   /* Keep touch fields at 16px in either orientation so iOS does not zoom on focus. */
-  @media (max-width: 720px), (any-pointer: coarse) { textarea, select { font-size: 16px } }
+  @media (max-width: 720px), (any-pointer: coarse) { textarea, select, .lora input { font-size: 16px } }
   @media (max-width: 720px) {
     body { padding: var(--safe-top) calc(8px + var(--safe-right)) calc(8px + var(--safe-bottom)) calc(8px + var(--safe-left)) }
     .brand { height: 52px; font-size: 16px }
@@ -159,6 +166,7 @@
     </div>
     <textarea id="prompt" rows="1" aria-label="Prompt"></textarea>
   </div>
+  <div id="loras" hidden></div>
   <div class="toolbar">
     <button id="attach" type="button">
       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
@@ -210,6 +218,13 @@
   let picture = null;
   // The shape that was picked; null for the picture's or the model's own.
   let shape = null;
+  // The LoRAs of the folder the server was started with, and those picked, by file
+  // name with the strength beside each.
+  let loras = [];
+  const chosen = new Map();
+  // The model the server was started with (`--model`), that the page begins with
+  // where its address names none.
+  let begin = null;
 
   const kind = model => model.output_modalities[0];
   const picked = () => models.find(model => model.id === $('model').value);
@@ -264,6 +279,31 @@
       element('option', {value, textContent})));
     $(id).value = choices.some(([value]) => value === chosen) ? chosen : choices[0]?.[0];
     $(id).parentElement.hidden = !choices.length;
+  }
+
+  // A check box for each LoRA the server may be asked for, and the strength field
+  // beside it (disabled until it is picked).
+  function showLoras() {
+    for (const name of [...chosen.keys()]) if (!loras.includes(name)) chosen.delete(name);
+    $('loras').replaceChildren(...loras.map(name => {
+      const picked = chosen.has(name);
+      const strength = element('input', {type: 'number', step: 'any', value: String(chosen.get(name) ?? 1), disabled: !picked});
+      strength.setAttribute('aria-label', `Strength of ${name}`);
+      const tick = element('input', {type: 'checkbox', checked: picked});
+      tick.setAttribute('aria-label', name);
+      tick.addEventListener('change', () => {
+        if (tick.checked) chosen.set(name, Number(strength.value) || 1);
+        else chosen.delete(name);
+        strength.disabled = !tick.checked;
+        withdraw();
+      });
+      strength.addEventListener('input', () => {
+        if (tick.checked) chosen.set(name, Number(strength.value) || 1);
+        withdraw();
+      });
+      return element('label', {className: 'lora'}, tick, element('span', {textContent: name}), strength);
+    }));
+    $('loras').hidden = !loras.length;
   }
 
   // A size of a shape, no larger than the model makes it, each side a multiple of 32.
@@ -322,7 +362,11 @@
 
   async function loadModels() {
     try {
-      models = (await (await ask('create/models')).json()).data;
+      const listed = await (await ask('create/models')).json();
+      models = listed.data;
+      loras = listed.adapters ?? [];
+      begin = listed.model ?? null;
+      showLoras();
     } catch (error) {
       // What was made stays in view when the server has ended.
       if (!models.length) fail(error);
@@ -340,7 +384,7 @@
     const fresh = !models.some(({id}) => id === before);
     // The model that the page was opened with, as the app has it picked.
     const asked = new URLSearchParams(location.hash.slice(1)).get('model');
-    $('model').value = fresh ? (models.find(({id}) => id === asked) ?? first()).id : before;
+    $('model').value = fresh ? (models.find(({id}) => id === asked) ?? models.find(({id}) => id === begin) ?? first()).id : before;
     const opened = $('form').hidden;
     $('form').hidden = false;
     showModel({fresh});
@@ -384,6 +428,7 @@
     if ($('steps').value) fields.steps = $('steps').value;
     if ($('shape').value) fields.size = sides(model, $('size').value, $('shape').value).join('x');
     if (kind(model) === 'video') fields.seconds = $('seconds').value;
+    if (chosen.size) fields.adapter = [...chosen].map(([name, strength]) => strength === 1 ? name : `${name}=${strength}`);
     if (picture) fields[model.generation.picture.field] = picture.file;
     const lacks = lacking(fields);
     if (!lacks?.bytes) return generate({kind: kind(model), fields, lacks});
@@ -422,7 +467,9 @@
     const clock = setInterval(renderProgress, 1000);
     look(item);
     const body = new FormData();
-    for (const [name, value] of Object.entries({...fields, stream: 'true'})) body.append(name, value);
+    for (const [name, value] of Object.entries({...fields, stream: 'true'})) {
+      for (const each of [].concat(value)) body.append(name, each);
+    }
     try {
       if (lacks) await fetchModel(item, controller.signal);
       item.lacks = null;

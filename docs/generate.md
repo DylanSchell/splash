@@ -80,8 +80,9 @@ Hub, as a mirror, the token goes there, but to one on another computer only over
 ## On a page
 
 `splash create` opens a page in your browser that makes images and videos: a prompt,
-the model, its [steps](#steps), a shape and a size, a video's length, and a picture to
-edit or that a video starts from. **Generate in Browser**, under the app's
+the model, its [steps](#steps), a shape and a size, a video's length, a picture to
+edit or that a video starts from, and a checkbox for each LoRA of its
+[`--generation-adapters`](#adapters) folder with the field of its strength. **Generate in Browser**, under the app's
 image and video models, opens it with the one picked. It is for a first try and has no more than that. A language model that runs goes on
 beside it, and both then share the GPU.
 
@@ -102,6 +103,7 @@ have this server do it.
 | --- | --- |
 | `--port PORT` | Its port: by default 8100, or the next one if another program has that. |
 | `--model ID` | The model that the page begins with. |
+| `--generation-adapters DIR` | The folder of `.safetensors` LoRAs that a request to the API may name in its `adapter` field, by file name, and that the page offers to pick ([Adapters](#adapters)). |
 | `--no-browser` | Say where the page is, and open no browser. |
 
 A second `splash create` shows the page of the first.
@@ -581,7 +583,10 @@ With `--disable-ane` none of these makes a difference. It takes longer.
 `.lora_B`, `.lora_down` and `.lora_up`, or `.lora.down` and `.lora.up`, with or
 without an `.alpha`, or with the one that diffusers states in the file's
 metadata. It may update the blocks and the layers around them, and those layers
-and the blocks' norms also by differences (`.diff`, `.diff_b`). One of
+and the blocks' norms also by differences (`.diff`, `.diff_b`). `splash create
+--generation-adapters DIR` and `splash serve --generation --generation-adapters
+DIR` let a request name a file of that folder in its `adapter` field, by name.
+One of
 Qwen-Image-2.1, of Z-Image or of Ideogram has the names of ComfyUI or of diffusers,
 and one of MiniMax-H3 was made for ComfyUI, as most published ones are. A file that
 holds anything else is refused, and the message names what. For MiniMax-H3:

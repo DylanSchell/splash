@@ -135,6 +135,11 @@ class GenerationJobs:
         )
         self._thread.start()
 
+    @property
+    def adapters(self):
+        """The folder of the .safetensors LoRAs a request may name, or None."""
+        return self._adapters
+
     def of_kind(self, kind):
         """The jobs of a kind (new) that wait, run or stay, the oldest first."""
         with self._changed:

@@ -13,6 +13,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+from safetensors.numpy import save_file
+
 from dev.tests.generation_fixtures import (
     IDEOGRAM,
     PICTURE,
@@ -34,6 +37,8 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const html = require('node:fs').readFileSync(process.argv[1], 'utf8');
 const listed = JSON.parse(process.argv[2]);
+const listedAdapters = JSON.parse(process.argv[3] ?? '[]');
+const listedModel = JSON.parse(process.argv[4] ?? 'null');
 let focused = null;
 const markup = html.slice(html.indexOf('<header'), html.indexOf('<script>'));
 
@@ -61,13 +66,13 @@ class Element {
   focus() { focused = this; }
 }
 
-function open({models = listed, storage = new Map(), tab = new Map(), hash = ''} = {}) {
+function open({models = listed, adapters = listedAdapters, model = listedModel, storage = new Map(), tab = new Map(), hash = ''} = {}) {
   const elements = {};
   for (const [, tag, id, rest] of markup.matchAll(/<(\w+)\b[^>]*?\bid="([^"]+)"([^>]*)>/g)) {
     elements[id] = Object.assign(new Element(tag), {hidden: / hidden/.test(rest), parentElement: new Element()});
   }
   const requests = [], handlers = {}, files = [];
-  const page = {elements, requests, handlers, files, storage, models, passed: 0};
+  const page = {elements, requests, handlers, files, storage, models, adapters, model, passed: 0};
   const context = vm.createContext({
     document: {
       body: new Element(), getElementById: id => elements[id], createElement: tag => new Element(tag), querySelectorAll: () => [],
@@ -83,11 +88,11 @@ function open({models = listed, storage = new Map(), tab = new Map(), hash = ''}
     AbortController, TextDecoder, Uint8Array, Blob, File, FormData, atob, console,
     fetch(path, options = {}) {
       if (path === 'create/models') {
-        return page.models ? Promise.resolve(answer({data: page.models})) : Promise.reject(new TypeError('Load failed'));
+        return page.models ? Promise.resolve(answer({data: page.models, adapters: page.adapters, model: page.model})) : Promise.reject(new TypeError('Load failed'));
       }
       return new Promise((resolve, reject) => {
         requests.push({path, method: options.method ?? 'GET', signal: options.signal, resolve, reject,
-          fields: typeof options.body === 'string' ? JSON.parse(options.body) : options.body && Object.fromEntries(options.body)});
+          fields: typeof options.body === 'string' ? JSON.parse(options.body) : options.body && formFields(options.body)});
         if (options.signal?.aborted) reject(options.signal.reason);
         options.signal?.addEventListener('abort', () => reject(options.signal.reason));
       });
@@ -99,6 +104,8 @@ function open({models = listed, storage = new Map(), tab = new Map(), hash = ''}
 
 const settle = async () => { for (let turn = 0; turn < 20; turn++) await new Promise(setImmediate); };
 const answer = (body, ok = true) => ({ok, statusText: 'Bad Gateway', json: async () => body, blob: async () => new Blob(['a video'])});
+// The fields of a form, a name several times as the list of its values.
+const formFields = form => { const fields = {}; for (const [name, value] of form) fields[name] = name in fields ? [].concat(fields[name], value) : value; return fields; };
 const refuse = message => answer({error: {message}}, false);
 const pick = (page, id, value) => {
   assert.ok(page.elements[id].options.some(option => option.value === value && !option.disabled), `${id} has no ${value}`);
@@ -244,6 +251,55 @@ class PageServerTest(DownloadsTestCase):
                 body = {} if method == "POST" else None
                 self.assertEqual(self.ask(method, path, body)[0], 404)
 
+    def test_an_adapter_is_a_file_of_the_folder_that_the_server_has(self):
+        save_file(
+            {"weight": np.zeros(1, np.float32)}, self.adapters / "style.safetensors"
+        )
+        status, kind, said = self.ask(
+            "POST",
+            "/v1/images/generations",
+            {
+                "model": QWEN,
+                "prompt": "a cat",
+                "size": "64x32",
+                "adapter": "missing.safetensors",
+            },
+        )
+        self.assertEqual((status, kind), (400, "application/json"))
+        self.assertEqual(
+            json.loads(said)["error"]["message"],
+            "adapter must be NAME or NAME=STRENGTH of style.safetensors",
+        )
+        status, _, _ = self.ask(
+            "POST",
+            "/v1/images/generations",
+            {
+                "model": QWEN,
+                "prompt": "a cat",
+                "size": "64x32",
+                "adapter": "style.safetensors=0.5",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            self.seen()[0]["adapters"],
+            [{"path": str(self.adapters / "style.safetensors"), "strength": 0.5}],
+        )
+
+    def test_it_lists_the_loras_of_the_folder_it_has(self):
+        for name in ("style.safetensors", "look.safetensors", "notes.txt"):
+            (self.adapters / name).touch()
+        response = json.loads(self.ask("GET", "/create/models")[2])
+        self.assertEqual(
+            response["adapters"], ["look.safetensors", "style.safetensors"]
+        )
+        self.assertIsNone(response["model"])
+
+    def test_the_page_begins_with_the_model_the_server_was_started_with(self):
+        self.page.page_model = QWEN
+        response = json.loads(self.ask("GET", "/create/models")[2])
+        self.assertEqual(response["model"], QWEN)
+
     def test_a_server_of_a_language_model_has_none_of_it(self):
         """Nor does anything that is asked of one download."""
         origin = {"Origin": f"http://127.0.0.1:{self.server.server.server_port}"}
@@ -292,6 +348,7 @@ class PageServerTest(DownloadsTestCase):
         mock.patch.stopall()
         root = self.root / "none"
         answer = mock.Mock()
+        answer.generation_jobs = None
         with (
             mock.patch.object(create.paths, "MODELS", root / "models"),
             mock.patch("huggingface_hub.constants.HF_HUB_CACHE", str(root / "hub")),
@@ -411,11 +468,16 @@ class PageTest(DownloadsTestCase):
     def run_page(self, program):
         """Run it over the models that its server would list."""
         answer = mock.Mock()
+        answer.generation_jobs = self.jobs
         create.get_models(answer)
-        listing = answer.send_json.call_args.args[1]["data"]
+        response = answer.send_json.call_args.args[1]
         result = subprocess.run(
             [NODE, "-e", f"{HARNESS}(async () => {{{program}}})();", PAGE]
-            + [json.dumps(listing)],
+            + [
+                json.dumps(response["data"]),
+                json.dumps(response["adapters"]),
+                json.dumps(response.get("model")),
+            ],
             capture_output=True,
             text=True,
             timeout=20,
@@ -501,6 +563,61 @@ pick(page, 'shape', '9:16');
 pick(page, 'model', 'Comfy-Org/MiniMax-H3');
 assert.deepEqual(titles(page, 'steps'), ['6 steps', '8 steps', '4 steps · 1.6 GB to download', '2 steps']);
 assert.deepEqual([page.elements.shape, page.elements.size, page.elements.seconds].map(menu => menu.value), ['9:16', '480p', '3']);
+""")
+
+    def test_the_page_begins_with_the_model_the_server_was_started_with(self):
+        self.run_page(r"""
+for (const [hash, model, wanted] of [
+  ['', 'Comfy-Org/Qwen-Image-2.1:Turbo', 'Comfy-Org/Qwen-Image-2.1:Turbo'],
+  ['', null, 'Comfy-Org/Z-Image-Turbo'],
+  ['#model=Comfy-Org/MiniMax-H3-Image', 'Comfy-Org/Qwen-Image-2.1:Turbo', 'Comfy-Org/MiniMax-H3-Image'],
+]) {
+  const page = open({hash, model});
+  await settle();
+  assert.equal(page.elements.model.value, wanted);
+}
+""")
+
+    def test_the_page_offers_the_loras_of_the_folder_and_their_strengths(self):
+        self.run_page(r"""
+const page = open({adapters: ['style.safetensors', 'detail.safetensors']});
+const {elements} = page;
+await settle();
+assert.equal(elements.loras.hidden, false);
+const [style, detail] = elements.loras.children;
+const [styleTick, styleName, styleStrength] = style.children;
+assert.equal(styleName.textContent, 'style.safetensors');
+assert.equal(styleTick.checked, false);
+assert.equal(styleStrength.disabled, true);
+write(page, 'a cat');
+const asked = async () => {
+  submit(page);
+  const {adapter} = page.requests.at(-1).fields;
+  page.requests.at(-1).resolve(refuse('enough'));
+  await settle();
+  return adapter;
+};
+assert.equal(await asked(), undefined);
+styleTick.checked = true;
+styleTick.handlers.change();
+assert.equal(styleStrength.disabled, false);
+styleStrength.value = '0.5';
+styleStrength.handlers.input();
+assert.equal(await asked(), 'style.safetensors=0.5');
+const [detailTick] = detail.children;
+detailTick.checked = true;
+detailTick.handlers.change();
+assert.deepEqual(await asked(), ['style.safetensors=0.5', 'detail.safetensors']);
+styleTick.checked = false;
+styleTick.handlers.change();
+assert.equal(await asked(), 'detail.safetensors');
+// Without a folder of adapters, or an empty one, there is nothing to pick.
+for (const adapters of [[], undefined]) {
+  const plain = open({models: listed.slice(0, 1), adapters});
+  await settle();
+  assert.equal(plain.elements.loras.hidden, true);
+  assert.equal(plain.elements.loras.children.length, 0);
+}
 """)
 
     def test_every_size_it_offers_is_one_the_model_makes(self):

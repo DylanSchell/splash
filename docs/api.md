@@ -1096,8 +1096,9 @@ taken its tower in yet ([vision](models.md#vision)).
 
 ## Images and videos
 
-A server started with `--generation` also makes images and videos, with the
-models of [`splash generate`](generate.md) that are installed. A request never
+A server started with `--generation` also makes images and videos, and so does
+[`splash create`](generate.md#on-a-page), with the models of
+[`splash generate`](generate.md) that are installed. A request never
 downloads one: `splash generate` installs a model with its first use, or the app
 on its Server page, and the server takes it from then on. So it is with what a
 number of [steps](generate.md#steps) needs beside its model. `/v1/models` lists
@@ -1134,7 +1135,7 @@ say what a field takes and what it is when left out, and its limits hold here:
 | `model` | all | An installed model that makes what the path makes. Left out, the first in the [table](generate.md) that is installed and takes what is given, and one [in 16 bits](generate.md#16-bit-weights) only where none in int8 does |
 | `size` | all | `WIDTHxHEIGHT`; `auto` is the default size |
 | `seed` | all | The answer names the one used |
-| `adapter` | all | A LoRA by its file's name in the folder of `--generation-adapters`, `NAME` or `NAME=STRENGTH`, or a list of them |
+| `adapter` | all | A LoRA by its file's name in the folder of `--generation-adapters` (of `splash serve --generation` or `splash create`), `NAME` or `NAME=STRENGTH`, or a list of them |
 | `image` | edits | The images to edit, one or several, required. In JSON also `images`, as OpenAI has it |
 | `input_reference`, `first_frame` | videos | The image the video starts from |
 | `last_frame` | videos | The image it ends on |
