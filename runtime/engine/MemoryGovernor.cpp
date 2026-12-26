@@ -18,12 +18,6 @@ namespace splash::engine {
 
 namespace {
 
-// The host's spare memory above its spare reserve, beside `reservedBytes`
-// being allocated: the room growth no request in service needs takes from.
-uint64_t spareHeadroom(const HostMemory &host, uint64_t spareReserveBytes, uint64_t reservedBytes) noexcept {
-  return saturatingSubtract(saturatingSubtract(host.spare, spareReserveBytes), reservedBytes);
-}
-
 // The class whose rule the host applies to a claim: memory a lane in
 // service takes in any case (ClaimSpec::laneNeeds) it judges as the lane's
 // growth.

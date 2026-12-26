@@ -524,10 +524,8 @@ AneFfn::AneFfn(metal::MetalBackend &backend, const Linear &linear, std::span<con
             if (input == inputs[kind].end()) throw std::logic_error("ANE FFN program has an unknown input " + name);
             surfaces.push_back(*input->surfaces[input->width ? set : step]);
           }
-          evaluation.bindings[set].push_back(program_->bind(procedure, surfaces, memory_.steps[step].partial));
+          evaluation.bindings[set].push_back(program_->bind(procedure, surfaces, {&memory_.steps[step].partial, 1}));
         }
-        evaluation.bindings.push_back(program_->bind(procedure, surfaces, {&memory_.partial, 1}));
-      }
     }
   }
 
