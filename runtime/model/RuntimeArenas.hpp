@@ -98,7 +98,8 @@ struct RuntimeGeometry final {
     target.hyperStreamElement = streamElement;
     result.draft = draft;
     result.target = std::move(target);
-    result.target.kvLayout.format = kvFormat;
+    result.target.kvLayout = descriptor.kvLayout(kvFormat);
+    result.target.stateLayout = descriptor.stateLayout.target;
     result.target.stateLayout.format = stateFormat;
     result.target.ropeScaling = descriptor.ropeScaling;
     if (parts.kv) result.spilledKv = descriptor.capabilities.sparseKv;
@@ -112,11 +113,14 @@ struct RuntimeGeometry final {
     } else if (!mixture) {
       result.prefillChunks = 2;
     }
+    // A draft reads the target's rows and shares its vocabulary; a model
+    // without one captures none.
+    const bool draftFits = !result.draft.present() ||
+                           (result.target.hiddenSize == result.draft.hiddenSize &&
+                            result.target.vocabularySize == result.draft.vocabularySize);
     if (!result.target.valid() || !result.draft.stateLayout().valid() ||
         (parts.kv && !result.target.kvLayout.spillable()) ||
-        result.target.contextTokens() != descriptor.capabilities.maximumContextTokens ||
-        result.target.hiddenSize != result.draft.hiddenSize ||
-        result.target.vocabularySize != result.draft.vocabularySize ||
+        result.target.contextTokens() != descriptor.capabilities.maximumContextTokens || !draftFits ||
         result.target.capturedHiddenSize() != result.draft.targetHiddenSize()) {
       throw std::invalid_argument("invalid model runtime geometry");
     }
@@ -129,8 +133,11 @@ struct RuntimeGeometry final {
     return result;
   }
 
+  // The pairs of the RoPE tables of a DFlash2 draft's rows; DSpark rotates
+  // its latents itself (ops::LatentRotation), and a model without a draft
+  // has none.
   [[nodiscard]] uint32_t draftRotaryPairs() const noexcept {
-    return draft.attentionHeadDimension / 2;
+    return draft.dflash() ? draft.attentionHeadDimension / 2 : 0;
   }
   [[nodiscard]] uint32_t maskWords() const noexcept {
     return maskWordsPerToken(target.vocabularySize);
@@ -152,8 +159,14 @@ struct RuntimeGeometry final {
           .attentionPairs = denseAttentionPairs(geometry.target.nativeContextTokens - kPrefillRows, kPrefillRows)};
 }
 
-// How far back the rows of an attention layer read; a sliding window counts the row's own key.
+// How far the rows of attention layer `attention` of `target` reach back: a
+// sliding layer's window, the row's own key included (the window's other
+// keys are kv::Layout::windowTokens); a block-sparse target's indexer
+// selection; DeepSeek-V4.1's window and its indexer's top groups, at any
+// depth; else every key.
 [[nodiscard]] inline AttentionReach attentionReach(const QwenTargetGeometry &target, uint32_t attention) noexcept {
+  if (target.deepseek.present())
+    return {.windowTokens = target.slidingWindow + target.deepseek.indexerTopGroups};
   if (const uint32_t window = target.attentionVariant(attention).windowTokens)
     return {.windowTokens = window + 1};
   if (target.kvLayout.reads == kv::Reads::SelectedBlocks)
@@ -499,13 +512,15 @@ public:
         get(PrefillTensor::TargetInverseFrequencies).contents());
     auto *draft = static_cast<float *>(
         get(PrefillTensor::DraftInverseFrequencies).contents());
-    if ((geometry.target.rotaryPairs && !target) || !draft)
+    // A model without a draft has no draft frequencies.
+    if ((geometry.target.rotaryPairs && !target) || (!draft && geometry.draftRotaryPairs()))
       throw std::logic_error("RoPE frequencies are not CPU-visible");
     if (geometry.target.rotaryPairs)
       rotaryInverseFrequencies(geometry.target.rotaryTheta, geometry.target.rotaryPairs,
                                geometry.target.ropeScaling, {target, geometry.target.rotaryPairs});
-    rotaryInverseFrequencies(geometry.draft.rotaryTheta, geometry.draftRotaryPairs(), {},
-                             {draft, geometry.draftRotaryPairs()});
+    // A DSpark draft or a model without one has no draft RoPE table.
+    if (const uint32_t pairs = geometry.draftRotaryPairs())
+      rotaryInverseFrequencies(geometry.draft.rotaryTheta, pairs, {}, {draft, pairs});
     // Split projections return their counters to zero; they start there.
     if (const metal::MetalBuffer counters = get(PrefillTensor::LinearCounters))
       std::memset(counters.contents(), 0, counters.sizeBytes());
@@ -797,10 +812,16 @@ public:
 
   static uint64_t gateScratchBytes(const RuntimeGeometry &geometry,
                                   const ops::ExecutionPlans &operators) {
-    // The target's dense FFN and the draft, which is always dense, use the one gate buffer in turn.
-    const uint64_t draft = operators.draftLinear().gateUpWorkspace(
-        {geometry.draft.intermediateSize, geometry.draft.hiddenSize},
-        operators.draftStepRows(geometry.draft.longestBlock, geometry.target.lanes));
+    // One private gate buffer is reused serially by the target dense FFN (when
+    // present), over a step's rows, and the always-dense DFlash draft, over
+    // its block's, when the model has one. Sparse target FFNs use their own
+    // route-major arena tensors, but must not remove the draft's scratch.
+    // DSpark's experts run on its own.
+    const uint64_t draft =
+        geometry.draft.dflash()
+            ? operators.draftLinear().gateUpWorkspace({geometry.draft.intermediateSize, geometry.draft.hiddenSize},
+                                        geometry.target.lanes * kDraftRows)
+            : 0;
     uint64_t target = 0;
     for (const auto &p : geometry.target.gateUpProjections)
       target = std::max(target, operators.decodeLinear().gateUpWorkspace(p, geometry.target.stepRows()));

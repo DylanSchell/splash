@@ -118,7 +118,7 @@ kernel void moe_expert_int8_down(device const char *codes [[buffer(0)]],
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s = moe_gguf_segment<Shared>(
       tile.expert, p.down.experts, p.down.input_size, p.down.output_size, p.down.routed_format, p.down.shared_format,
-      slots, chunks, p.down.floor_slots, p.down.chunk_slots, 2, sw0, sw1, smeta);
+      p.down.routed_slot_bytes, slots, chunks, p.down.floor_slots, p.down.chunk_slots, 2, sw0, sw1, smeta);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.down.experts, 2);
   const MoeInt8Rows x =
       moe_int8_rows<false>(codes, reinterpret_cast<device const float2 *>(codes + ulong(p.routes) * p.down.input_size),

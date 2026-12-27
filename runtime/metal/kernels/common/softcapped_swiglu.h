@@ -16,3 +16,13 @@ template <uint GateCap, uint UpCap> struct SoftcappedSwiglu {
            (up_cap * precise::tanh(up / up_cap));
   }
 };
+
+// A SwiGLU whose experts clamp their inputs, as DeepSeek-V4.1's do: up to
+// [-Limit, Limit] and the gate to at most Limit, then up * silu(gate), in
+// fp32. The limit is a compiled MoE routing's (ops::kCompiledMoeRoutings).
+template <uint Limit> struct ClampedSwiglu {
+  static float value(float up, float gate) {
+    const float limit = float(Limit);
+    return clamp(up, -limit, limit) * splash_silu(min(gate, limit));
+  }
+};

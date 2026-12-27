@@ -728,6 +728,15 @@ class Repository:
         return cls.local_files(str(path), _paths(path))
 
     @classmethod
+    def local_draft(cls, path):
+        """A local draft: a DFlash2 draft's directory, or a DSpark draft's
+        GGUF file, the one file of its source."""
+        path = Path(path)
+        if path.suffix == ".gguf" and path.is_file():
+            return cls.local_files(str(path), {path.name: path})
+        return cls.local_directory(path)
+
+    @classmethod
     def local_files(cls, name, paths):
         """name, the local files paths maps each file name to, wherever each
         lies."""
@@ -763,12 +772,30 @@ class Repository:
         unreachable=None,
         unreachable_kind=None,
     ):
-        """name at the commit revision names now, asked for unless installed answers it.
-        Without the Hub installed or a cached snapshot of that revision stands in."""
+        """name at the commit revision names now; this decides whether the
+        Hub is asked.
+
+        Only an absolute path is local (parse_draft_model makes a --draft-model
+        directory or GGUF absolute; a target is always a Hub ID). installed is the
+        commit a verified installation records, whose links name its files
+        wherever HF_HUB_CACHE points now; with it, a commit revision (which
+        never moves) or HF_HUB_OFFLINE returns that commit, unlisted, without a
+        request or a look at the Hub cache. Otherwise one request resolves
+        revision; a default branch's commit is recorded here where it is
+        installed, else once a download of it ends (_record_default_branch).
+        When the Hub cannot answer, installed stands in the same way, with
+        unreachable_reason and its class (unreachable_kind, failure_kind);
+        without it, a cached snapshot does
+        (_cached_commits); without either, the ModelError carries that class
+        for the app. unreachable and unreachable_kind, from another repository
+        this start, stand for the Hub's answer without a request. A different
+        revision is never substituted here; offline, a default branch's GGUF
+        variant the recorded snapshot lacks may be taken from another
+        (upstream._cached_holding)."""
         from huggingface_hub import constants
 
         if Path(name).is_absolute():
-            return cls.local_directory(name)
+            return cls.local_draft(name)
         models.validate_repo_id(name)
         if installed and (
             constants.HF_HUB_OFFLINE or models.is_hex_digest(revision, 40)

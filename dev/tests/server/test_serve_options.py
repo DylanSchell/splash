@@ -200,10 +200,15 @@ OPTIONS = {
         },
         ("0", "bad", "-2G"),
     ),
-    "--expert-file-cache": values(
-        "--expert-file-cache",
-        {"off": "off", "on": "on"},
-        ("", "auto", "ON", "true"),
+    "--route-prior": values(
+        "--route-prior",
+        {"0": 0.0, "0.1": 0.1, ".25": 0.25, "0.999": 0.999},
+        ("1", "-0.1", "nan", "inf", "bad", ""),
+    ),
+    "--route-protect": values(
+        "--route-protect",
+        {"0": 0, "2": 2, "5": 5},
+        ("-1", "1.5", "two", ""),
     ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",

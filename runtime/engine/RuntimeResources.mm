@@ -354,9 +354,11 @@ void reportStreamedStores(const model::LoadedModel &loaded, const model::Streama
   }
 }
 
-void reportVerifyRows(model::VerifyRows rows, bool streamed) {
-  if (rows == model::VerifyRows::All)
-    logLine("Decode cycles verify up to eight rows a request (--verify-rows all).");
+// Without a draft a lane's rows are its anchor and the chain its prompt or
+// grammar proposes, whole where no cost line prices them.
+void reportVerifyRows(model::VerifyRows rows, bool streamed, bool drafts) {
+  if (rows == model::VerifyRows::All || (!drafts && !streamed))
+    logLine("Decode cycles verify every row of the ", drafts ? "draft's block (--verify-rows all)." : "host chains.");
   else
     logLine("Decode cycles verify the rows ",
             streamed ? "their cost line's floor passes" : "of the step their measured costs choose",
@@ -493,7 +495,7 @@ std::string startMemoryRefusal(std::string_view why) {
 
 void requireLoadedModel(const model::LoadedModel &loaded) {
   if (!loaded.targetActualAllocatedBytes() ||
-      !loaded.draft.actualAllocatedBytes ||
+      (loaded.descriptor.draft.present() && !loaded.draft.actualAllocatedBytes) ||
       (loaded.descriptor.hasVision() && !loaded.vision.actualAllocatedBytes) ||
       loaded.manifestFingerprintSha256.empty() ||
       loaded.targetManifestFingerprint().empty()) {
@@ -661,7 +663,8 @@ void RuntimeResources::finishAneFfn(double prefillMilliseconds, model::RuntimeMo
 }
 
 ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesConfig &config,
-                          const std::shared_ptr<model::SsdReaders> &readers) {
+                          const std::shared_ptr<model::SsdReaders> &readers,
+                          const ops::ExecutionPlans &operators) {
   ModelFiles files;
   // A table set off is among the images that load, so its streaming is never planned.
   files.weights = model::streamableWeights(config.modelRoot, config.model,
@@ -675,7 +678,8 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
        .readers = readers,
        .weights = config.weights,
        .verifyRows = config.verifyRows,
-       .lanes = config.lanes});
+       .lanes = config.lanes},
+      &operators);
   files.geometry = model::targetGeometry(files.target);
   files.weights.loadedBytes += files.geometry.headNormBytes;
   return files;
@@ -683,11 +687,11 @@ ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesCo
 
 StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, const ModelFiles &files,
                                           const DeviceCapabilities &device, const ops::ExecutionPlans &operators,
-                                          uint32_t requestedContextTokens, uint32_t lanes) {
+                                          uint32_t requestedContextTokens, uint32_t lanes,
+                                          uint32_t expertSlotSizes) {
   const model::StreamableWeights &weights = files.weights;
   const model::ModelCapabilities &capabilities = config.model.capabilities;
-  kv::Layout kvLayout = config.model.targetKvLayout;
-  kvLayout.format = config.kvFormat;
+  kv::Layout kvLayout = config.model.kvLayout(config.kvFormat);
   model::CompositeStateLayout states = config.model.stateLayout;
   states.target.format = config.stateFormat;
   states.target.cachedCodes = !config.exactCachedStates;
@@ -700,8 +704,13 @@ StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, 
       .windowTokens = capabilities.maximumContextTokens,
       .requestedContextTokens = requestedContextTokens,
       .relaunchContextTokens = config.relaunchContext,
-      .experts = {weights.expertBytes, weights.expertMinimumBytes, config.expertMemory, weights.expertWholeStoreBytes},
-      .table = {weights.tableBytes, weights.tableMinimumBytes, config.pleMemory},
+      .experts = {weights.expertBytes, weights.expertMinimumFor(expertSlotSizes), config.expertMemory,
+                  weights.expertWholeStoreBytes},
+      .table = {.allBytes = weights.tableBytes,
+                .minimumBytes = weights.tableMinimumBytes,
+                .setting = config.pleMemory,
+                .storeBytes = weights.tableBytes,
+                .streamsOnly = weights.tableStreamsOnly},
       .tableShareBytes = weights.tableShareBytes,
       .hotCacheBytes = config.sparseKvMemory,
       .sparseKv = capabilities.sparseKv,
@@ -794,8 +803,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // Declared before the model and the tier, which read on it, so that it is destroyed after them.
   auto readers = std::make_shared<model::SsdReaders>(model::kSsdReaders);
 
-  kv::Layout kvLayout = config.model.targetKvLayout;
-  kvLayout.format = config.kvFormat;
+  kv::Layout kvLayout = config.model.kvLayout(config.kvFormat);
   const kv::SlotFormat kvFormat(kvLayout);
   const bool kvMaySpill = config.model.capabilities.sparseKv && kvLayout.spillable();
   // Once the files open the room can only be lower, so the floors the stores were sized beside only shrink.
@@ -821,8 +829,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   StreamedMemoryPlan stores, fewerStores;
   // What the plan charges for the weights: as the files give them, then as they loaded.
   ModelMemoryFootprint weights;
-  const auto inputsOf = [&](uint32_t lanes) {
-    return streamedMemoryInputs(config, files, device, operators, requestedContextTokens, lanes);
+  // The slot sizes the routed experts' layouts share, 0 for a size each (planStores).
+  uint32_t expertSlotSizes = 0;
+  const auto inputsOf = [&](uint32_t lanes, uint32_t slotSizes) {
+    return streamedMemoryInputs(config, files, device, operators, requestedContextTokens, lanes, slotSizes);
   };
   const auto runtimeWith = [&](uint32_t lanes, bool kvSpills) {
     return plannedRuntime(config, files, operators, requestedContextTokens, lanes,
@@ -883,6 +893,17 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // Sizes the stores beside `stagingBytes`. A setting that no budget holds is refused at once.
   const auto planStores = [&](uint64_t stagingBytes) {
     StreamedMemoryResult planned = streamedPlan(inputs, stagingBytes, 0);
+    // Shared slot sizes (model::ExpertStoreOptions::slotSizes) where a size per layout does not fit and they do.
+    if (!planned.plan && files.weights.expertSharedMinimumBytes < files.weights.expertMinimumBytes) {
+      expertSlotSizes = model::kExpertSharedSlotSizes;
+      inputs = inputsOf(config.lanes, expertSlotSizes);
+      if (StreamedMemoryResult shared = streamedPlan(inputs, stagingBytes, 0); shared.plan)
+        planned = std::move(shared);
+      else {
+        expertSlotSizes = 0;
+        inputs = inputsOf(config.lanes, 0);
+      }
+    }
     if (!planned.plan && !planned.requiredBytes)
       throw RuntimeResourcesError(RuntimeResourceStage::Configuration, planned.error);
     stores = planned.plan.value_or(StreamedMemoryPlan{});
@@ -897,7 +918,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     return planned;
   };
   try {
-    files = readModelFiles(*backend, config, readers);
+    files = readModelFiles(*backend, config, readers, operators);
+    if (files.weights.tableStreamsOnly && config.pleMemory.mode == StreamedSetting::Mode::Off)
+      throw RuntimeResourcesError(RuntimeResourceStage::Configuration, "--ple-memory off: the table only streams");
     if (!files.weights.tableRefusal.empty()) {
       if (config.pleMemory.mode == StreamedSetting::Mode::Size)
         throw RuntimeResourcesError(RuntimeResourceStage::Configuration,
@@ -908,7 +931,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                          "loads with the weights");
     reportIgnoredSetting("--expert-memory", config.expertMemory, files.weights.expertBytes, config.model.name,
                          "routed experts", "load with their layers");
-    inputs = inputsOf(config.lanes);
+    inputs = inputsOf(config.lanes, expertSlotSizes);
     if (config.maximumMemoryBytes > inputs.hardBudgetBytes)
       logLine("--max-memory capped: its ", gibibytes(config.maximumMemoryBytes),
               " exceed the most it can set on this Mac, ", gibibytes(inputs.hardBudgetBytes),
@@ -946,7 +969,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                         config.lanes);
     if (config.lanes > model::ExecutionLimits::defaultLanes)
       fewerStores =
-          streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes, 0).plan.value_or(stores);
+          streamedPlan(inputsOf(model::ExecutionLimits::defaultLanes, expertSlotSizes), stateStagingBytes, 0)
+              .plan.value_or(stores);
     // Fail before loading what macOS cannot make room for; the guard keeps checking as residency grows.
     admitMetalOperation(weights.targetWeightsBytes + weights.draftWeightsBytes);
   } catch (const RuntimeResourcesError &) {
@@ -971,6 +995,8 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                .expertLentBytes = stores.expertLentBytes,
                                .expertFloorShare = stores.expertFloorShare,
                                .expertFileCache = config.expertFileCache,
+                               .expertSlotSizes = expertSlotSizes,
+                               .expertRoutePrior = config.routePrior,
                                .readers = readers,
                                .weights = config.weights,
                                .verifyRows = config.verifyRows,
@@ -1004,7 +1030,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   }
   const AneFfnModel splitModel =
       aneFfnModel(*backend, loaded, operators, config.kvFormat, config.buildId, {config.cancelled, {}});
-  reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr);
+  reportVerifyRows(config.verifyRows, loaded.expertStore() != nullptr, loaded.descriptor.draft.present());
 
   const auto requirePlan = [&] {
     EngineMemoryPlanResult planResult = planMemory(0);
@@ -1094,7 +1120,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
       const bool tableCosts = storeCosts("PLE table", &StreamedMemoryPlan::tableBytes);
       const uint64_t aneFfnBytes = memoryPlan.breakdown().aneFfnBytes;
       const std::optional<EngineMemoryPlan> fewer =
-          planWith(inputsOf(model::ExecutionLimits::defaultLanes), stateStagingBytes, aneFfnBytes).plan;
+          planWith(inputsOf(model::ExecutionLimits::defaultLanes, expertSlotSizes), stateStagingBytes, aneFfnBytes).plan;
       if (!expertsCost && !tableCosts && fewer)
         if (const uint32_t more = memoryPlan.compareDefaultLanes(*fewer, served))
           logLine("A concurrency limit of ", config.lanes, " (--max-concurrent-requests) leaves ", served,

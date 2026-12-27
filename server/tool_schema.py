@@ -614,8 +614,13 @@ def _type_reader(root):
 
 
 def _literal_texts(schema, root):
-    """The values of `schema` as a call's value tags write them, a string as its text
-    and any other as JSON; None when the schema does not list them all."""
+    """The values a parameter of `schema` takes when the schema lists them
+    all, as the grammar writes each in a call's value tags: a string as its
+    text, any other value as JSON, each text with whether it is JSON. An enum
+    or const lists its values, a schema whose only type is null or boolean
+    lists that type's, a union lists its members' and a local reference its
+    target's, narrowed by allOf members that list theirs. None when the
+    schema does not list them."""
     texts = {}
 
     def read(node):
@@ -630,14 +635,16 @@ def _literal_texts(schema, root):
         kind = kind[0] if isinstance(kind, list) and len(kind) == 1 else kind
         members = node.get("anyOf", node.get("oneOf"))
         if values is not None:
-            result = dict.fromkeys(
-                value
-                if isinstance(value, str)
-                else json.dumps(value, separators=(",", ":"))
-                for value in values
-            )
+            result = {}
+            for value in values:
+                if isinstance(value, str):
+                    result.setdefault(value, False)
+                else:
+                    result.setdefault(json.dumps(value, separators=(",", ":")), True)
         elif kind in ("null", "boolean"):
-            result = dict.fromkeys(["null"] if kind == "null" else ["true", "false"])
+            result = dict.fromkeys(
+                ["null"] if kind == "null" else ["true", "false"], True
+            )
         elif isinstance(members, list) and members:
             result = {}
             for member in members:
@@ -655,13 +662,16 @@ def _literal_texts(schema, root):
                 result = (
                     member_texts
                     if result is None
-                    else {text: None for text in result if text in member_texts}
+                    else {
+                        text: is_json
+                        for text, is_json in result.items()
+                        if text in member_texts
+                    }
                 )
         texts[id(node)] = result
         return result
 
-    result = read(schema)
-    return None if result is None else list(result)
+    return read(schema)
 
 
 def _definitions(schema):
@@ -891,21 +901,57 @@ def _lark_regex(pattern):
     return "/" + pattern.replace("/", r"\/") + "/"
 
 
+def _unspelled(*tags):
+    """Any text that spells none of `tags`."""
+    spelled = "|".join(re.escape(tag) for tag in tags)
+    return "/(?s:.*)/ & ~" + _lark_regex(f"(?s:.*)({spelled})(?s:.*)")
+
+
 def _text_rule(*tags):
     """The TEXT lexeme: any text that spells none of `tags`."""
-    spelled = "|".join(re.escape(tag) for tag in tags)
-    return "TEXT: /(?s:.*)/ & ~" + _lark_regex(f"(?s:.*)({spelled})(?s:.*)")
+    return "TEXT: " + _unspelled(*tags)
 
 
+# What the grammars write reads back as written: raw text does not run past
+# its value's close (_name_rule for names).
 _RAW_VALUE = "/(?s:.*)/"
 
 
-def _name(syntax):
-    """The lexeme of a name the model chooses, one that reads back as written. A name in
-    an attribute holds no quote: that ends the attribute, and lexing cannot back off."""
-    quote = '"' if syntax.attribute_names else ""
-    edge, inside = rf"[^<>{quote} \t\n\r]", rf"[^<>{quote}\n\r]"
-    return _lark_regex(rf"{edge}({inside}{{0,{MAX_NAME_LENGTH - 2}}}{edge})?")
+def _name_rule(syntax):
+    """A parameter's name as the grammars write one in `syntax`: neither
+    starting nor ending with the space reading strips, no longer than
+    reading takes, and without the characters a name ends at: < and >, and
+    the quote DSML closes one with."""
+    excluded = "<>" + syntax.key_close[0].strip("<>")
+    return _lark_regex(
+        rf"[^{excluded} \t\n\r]([^{excluded}\n\r]{{0,{MAX_NAME_LENGTH - 2}}}"
+        rf"[^{excluded} \t\n\r])?"
+    )
+
+
+def _writes_name(syntax, name):
+    """Whether a strict tool's parameter `name` reads back as written from
+    `syntax`'s tags and, as a function's name does (_name_markup), holds no
+    marker of them."""
+    return (
+        is_tag_name(name)
+        and syntax.key_close[0] not in name
+        and syntax.call_marker not in name
+    )
+
+
+def _name_markup(syntax, name):
+    """The markup of `syntax` that a function's `name` holds, which a call of
+    it would write inside its own tag: the marker the tags of `syntax` hold
+    and text outside calls cannot spell (DSML's, which opens each of its
+    tags), or the character a function's name ends at (DSML's quote), after
+    which the call would read as a call of another function. None where it
+    holds neither, as no tag name holds Qwen's or Flint's, each of which is
+    or holds < or >."""
+    return next(
+        (markup for markup in (syntax.call_marker, syntax.name_end) if markup in name),
+        None,
+    )
 
 
 def _tags(syntax, *tags):
@@ -925,7 +971,7 @@ def _written(chat_format, text):
 
 
 def _function_opening(chat_format, name):
-    """What follows the call's tag up to the arguments of a call of tool `name`."""
+    """What follows the call's tag, if any, up to the arguments of a call of tool `name`."""
     syntax = chat_format.call_syntax
     if syntax.tags_are_tokens:
         return " ".join(
@@ -937,11 +983,16 @@ def _function_opening(chat_format, name):
 
 
 def _key_tags(syntax):
-    """The tags around a parameter's name, which is a lexeme of its own: one spanning the
-    tags would win over another name that starts like it, and lexing cannot back off."""
-    return _tags(syntax, syntax.key_open), _tags(
-        syntax, syntax.key_close, syntax.value_open
-    )
+    """The tags around a parameter's name in a grammar, up to its value: its
+    opening, and its close before a text and before JSON, which are the same
+    where the template does not mark JSON apart. The name is a lexeme of its
+    own: one spanning "<parameter=url>" would win over another name that
+    starts like it, and lexing cannot back off."""
+    text_close = _tags(syntax, syntax.key_close, syntax.value_open)
+    json_close = text_close
+    if syntax.json_key_close is not None:
+        json_close = _tags(syntax, syntax.json_key_close, syntax.value_open)
+    return _tags(syntax, syntax.key_open), text_close, json_close
 
 
 def _raw_value(syntax, rule):
@@ -966,16 +1017,22 @@ def _json_arguments(schema):
 
 
 def _free_arguments(syntax):
-    """The arguments of a tool that is not strict: any names with raw text, or any object."""
+    """The arguments of a tool that is not strict: parameters in the chat
+    template's tags, each with any name and raw text, marked either way
+    where the template marks JSON apart, or for a call of the "json" kind any
+    object."""
     if syntax.arguments == "json":
         return _json_arguments({"type": "object"})
-    key_open, key_close = _key_tags(syntax)
+    key_open, text_close, json_close = _key_tags(syntax)
+    key_close = (
+        text_close if text_close == json_close else f"({text_close} | {json_close})"
+    )
     rules = [
         "%llguidance {}",
         "start: parameter*",
         f"parameter: {key_open} NAME {key_close} value",
         *_raw_value(syntax, "value"),
-        f"NAME: {_name(syntax)}",
+        f"NAME: {_name_rule(syntax)}",
         *_value_terminals(syntax),
     ]
     return "\n".join(rules) + "\n"
@@ -991,33 +1048,48 @@ def _union_members(schema):
     return [schema]
 
 
-def _parameter_rules(rule, prefix, value_schema, syntax):
-    """The rules of a strict tool's parameter, None when no value is possible. Its
-    schema must be self-contained, as framing makes it: it is its own reference root."""
+def _parameter_rules(rule, opening, value_schema, syntax):
+    """The rules of a parameter of a strict tool, from `opening`, its key's
+    opening and name, its value written as the template writes values, a
+    string as its text and any other value as JSON, each after the key close
+    the template sets before it, then the syntax's value close: raw text
+    when it may be any string, else one of the values each member of its
+    union lists, or JSON of the members that list none. None when no value is
+    possible. Framing makes each parameter schema self-contained, so it is
+    its own reference root: the members that list no value are one JSON
+    schema, the parameter schema with them as its union, whose references
+    reach its definitions as they are, and the grammar grows with the
+    parameter schema alone."""
+    _, text_close, json_close = _key_tags(syntax)
     closing = _tags(syntax, syntax.value_close)
     if value_schema is False:
         return None
+    # Each choice of value, with whether it is JSON.
     rules, choices, structured = [], [], []
     for member in _union_members(value_schema):
         texts = _literal_texts(member, value_schema)
         if texts is None:
             types = schema_types(member, value_schema)
             if types is None or "string" in types:
-                # Any text may be the value, the listed ones among it.
+                # Any text may be the value; the listed ones are among it. A
+                # value of no type may be marked as JSON too, and reads so.
+                close = text_close
+                if types is None and json_close != text_close:
+                    close = f"({text_close} | {json_close})"
                 return [
-                    f"{rule}: {prefix} {rule}_value",
+                    f"{rule}: {opening} {close} {rule}_value",
                     *_raw_value(syntax, f"{rule}_value"),
                 ]
             structured.append(member)
             continue
-        for text in texts:
+        for text, is_json in texts.items():
             if syntax.value_close in text:
                 raise APIError(400, "tool parameter enum contains XML framing")
             if text:
-                choices.append(json.dumps(text))
+                choices.append((json.dumps(text), is_json))
             else:
                 rules.append(f"{rule}_empty_{len(rules)}:")
-                choices.append(f"{rule}_empty_{len(rules) - 1}")
+                choices.append((f"{rule}_empty_{len(rules) - 1}", is_json))
     if structured:
         schema = (
             value_schema
@@ -1031,19 +1103,25 @@ def _parameter_rules(rule, prefix, value_schema, syntax):
                 "anyOf": structured,
             }
         )
-        choices.append(_json(schema))
+        schema = _grammar_compatible_schema(schema)
+        choices.append((f"%json {json.dumps(schema, separators=(',', ':'))}", True))
     if not choices:
         return None
-    return [
-        *rules,
-        f"{rule}: {prefix} ({' | '.join(dict.fromkeys(choices))}) {closing}",
-    ]
+    if text_close == json_close:
+        values = " | ".join(dict.fromkeys(choice for choice, _ in choices))
+        return [*rules, f"{rule}: {opening} {text_close} ({values}) {closing}"]
+    marked = []
+    for close, json_values in ((text_close, False), (json_close, True)):
+        values = [choice for choice, is_json in choices if is_json == json_values]
+        if values:
+            marked.append(f"{close} ({' | '.join(dict.fromkeys(values))})")
+    return [*rules, f"{rule}: {opening} ({' | '.join(marked)}) {closing}"]
 
 
 def _argument_grammar(schema, syntax):
-    """The arguments of a strict tool: the declared parameters in schema order, each
-    required one present, then any others the schema allows."""
-    key_open, key_close = _key_tags(syntax)
+    """The arguments of a strict tool: the declared parameters in schema
+    order, each required one present, then any others the schema allows."""
+    key_open = _key_tags(syntax)[0]
     properties = schema["properties"]
     required = schema["required"]
     written = [json.dumps(syntax.escaped_name(name)) for name in properties]
@@ -1051,10 +1129,10 @@ def _argument_grammar(schema, syntax):
     sequence = []
     for index, (name, value_schema) in enumerate(properties.items()):
         rule = f"parameter_{index}"
-        prefix = f"{key_open} {written[index]} {key_close}"
-        if value_schema is not False and not is_tag_name(name):
+        opening = f"{key_open} {written[index]}"
+        if value_schema is not False and not _writes_name(syntax, name):
             raise APIError(400, "invalid tool parameter name")
-        parameter_rules = _parameter_rules(rule, prefix, value_schema, syntax)
+        parameter_rules = _parameter_rules(rule, opening, value_schema, syntax)
         if parameter_rules is None:
             if name in required:
                 raise APIError(
@@ -1065,14 +1143,15 @@ def _argument_grammar(schema, syntax):
         sequence.append(rule + ("" if name in required else "?"))
     extra_rules = _parameter_rules(
         "extra",
-        f"{key_open} EXTRA_NAME {key_close}",
+        f"{key_open} EXTRA_NAME",
         schema["additionalProperties"],
         syntax,
     )
     if extra_rules is not None:
         declared = " | ".join(written)
         rules.append(
-            f"EXTRA_NAME: {_name(syntax)}" + (f" & ~({declared})" if declared else "")
+            f"EXTRA_NAME: {_name_rule(syntax)}"
+            + (f" & ~({declared})" if declared else "")
         )
         rules.extend(extra_rules)
         sequence.append("extra*")
@@ -1292,7 +1371,7 @@ def declared_tools(lists):
 
 
 def normalize_tools(
-    tools, tool_choice, parallel, responses_tools=None, declarations=()
+    tools, tool_choice, parallel, responses_tools=None, declarations=(), *, syntax=None
 ):
     """The normalized tools of a request, its own list first and then `declarations`,
     those of its system messages, and its ToolPolicy, None where it offers no tools."""
@@ -1327,6 +1406,19 @@ def normalize_tools(
             name = function.get("name")
             if not is_tag_name(name):
                 raise APIError(400, f"tool name must be {TAG_NAME_RULE}")
+            if syntax is not None and (markup := _name_markup(syntax, name)):
+                raise APIError(
+                    400,
+                    f"tool name {name} must not contain {markup!r}, "
+                    "the markup of this model's tool calls",
+                )
+            if syntax is not None and syntax.refuses_name(name):
+                raise APIError(
+                    400,
+                    f"tool name {name} must not contain "
+                    f"{syntax.namespace_separator!r} more than once, "
+                    "the separator of this model's tool namespaces",
+                )
             if name in defined:
                 raise APIError(400, f"duplicate tool name: {name}")
             schema = function.get("parameters")
@@ -1405,8 +1497,18 @@ def normalize_tools(
 def tool_grammar(
     policy, thinking, response_schema=None, *, chat_format, reasoning=True
 ):
-    """The output grammar of constrained tool calls, or of tools beside a response
-    schema, whose JSON answer an auto choice admits instead of the calls."""
+    """The output grammar of a request whose tool calls are constrained, or
+    whose tools stand beside a response schema: after the reasoning
+    chat_format lets come first (_reasoning), each call names an offered tool
+    in the chat template's layout (chat_format.call_syntax), with a strict
+    tool's arguments generated to its schema and any other's free. A
+    required choice starts with a call and a named one is that call; under
+    an auto choice text may come first. Parallel calls may be followed by
+    text and further calls, and a single call by whitespace only, but where
+    the template writes a turn's calls in one block (DSML's), the block
+    holds the calls, after any text, and whitespace alone follows it. Beside
+    an auto choice, a response schema admits its JSON answer instead of the
+    calls."""
     syntax = chat_format.call_syntax
     if syntax.arguments == "json":
         strict_arguments = {
@@ -1431,13 +1533,17 @@ def tool_grammar(
         side_grammars.append(
             {"name": "free_arguments", "lark_grammar": _free_arguments(syntax)}
         )
-    closing = (
-        f" {_tags(syntax, syntax.arguments_close, syntax.block_close)}"
-        if syntax.arguments_close
-        else ""
-    )
+    closing = ""
+    if syntax.empty_arguments:
+        closing += f" {_tags(syntax, syntax.empty_arguments)}?"
+    if syntax.arguments_close:
+        closing += f" {_tags(syntax, syntax.arguments_close, syntax.block_close)}"
     if syntax.arguments == "json":
         closing = ' "}"'
+    # The call's own tags, which grammars write as tokens; none where the
+    # tags around its function open and close it (DSML's).
+    open_tag = f"{syntax.call_tag} " if syntax.call_tag else ""
+    close_tag = f" {syntax.call_close}" if syntax.call_close else ""
     calls = []
     for index, name in enumerate(policy.schemas):
         arguments = "free_arguments"
@@ -1449,9 +1555,9 @@ def tool_grammar(
         opening = _function_opening(chat_format, name)
         if syntax.arguments == "json":
             opening += " " + json.dumps(syntax.json_prefix(name))
-        rule = f"call_{index}: {syntax.call_tag} {opening} @{arguments}{closing}"
+        rule = f"call_{index}: {open_tag}{opening} @{arguments}{closing}"
         # A turn of messages sets each call's close itself.
-        calls.append(rule if chat_format.stop_closes else f"{rule} {syntax.call_close}")
+        calls.append(rule if chat_format.stop_closes else f"{rule}{close_tag}")
     call = "(" + " | ".join(f"call_{index}" for index in range(len(calls))) + ")"
     if chat_format.stop_closes:
         body, rules = _turn(
@@ -1470,9 +1576,32 @@ def tool_grammar(
         )
         return json.dumps({"grammars": side_grammars}, separators=(",", ":"))
     text, text_rule = _answer_text(chat_format)
+    lead = None
     if not calls:
         # tool_choice "none": neither the text nor a JSON answer starts a call.
         body = text if response_schema is None else "answer"
+    elif syntax.calls_open:
+        # One block holds the calls. The text or whitespace before it holds
+        # the space the template sets before its opening, and text is lazy,
+        # up to the opening, which a greedy lexeme would run into. After the
+        # reasoning the generation prompt opened, that whitespace is its
+        # rule's (_reasoning).
+        calls_open = syntax.calls_open.lstrip()
+        held = f"{call} {_tags(syntax, syntax.call_end)}"
+        if policy.parallel:
+            held = f"({held})+"
+        block = f"{held} {_tags(syntax, syntax.calls_close)} WS"
+        if policy.required or response_schema is not None:
+            space = "" if thinking else "WS "
+            body = f"{space}{_tags(syntax, calls_open)} {block}"
+            if not policy.required:
+                body = f"(({body}) | answer)"
+        else:
+            body = f"({text} | lead {block})"
+            lead = (
+                f"lead[suffix={json.dumps(calls_open)}]: "
+                f"{_unspelled(syntax.call_marker, chat_format.think_close)}"
+            )
     elif policy.required or response_schema is not None:
         body = f"{call} " + (f"({text} {call})* {text}" if policy.parallel else "WS")
         if not policy.required:
@@ -1487,11 +1616,13 @@ def tool_grammar(
         main.append(think_rule)
     if text_rule is not None:
         main.append(text_rule)
+    if lead is not None:
+        main.append(lead)
     main.extend(
         [
             *calls,
             WHITESPACE_RULE,
-            _text_rule(syntax.call_tag, chat_format.think_close),
+            _text_rule(syntax.call_marker, chat_format.think_close),
         ]
     )
     side_grammars.insert(

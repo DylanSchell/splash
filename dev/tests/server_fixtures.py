@@ -1071,6 +1071,8 @@ def main_args(**overrides):
             "ple_file_cache": "auto",
             "expert_memory": None,
             "expert_file_cache": "off",
+            "route_prior": 0.0,
+            "route_protect": 0,
             "sparse_kv_memory": None,
             "weights": "original",
             "kv_format": "int8",

@@ -247,6 +247,7 @@ class CallbackStreamer:
         stop_sequences=(),
         on_stop=None,
         tags=(),
+        inner_tags=(),
         header_tag=None,
         begun_header=None,
         withheld_header=None,
@@ -270,7 +271,9 @@ class CallbackStreamer:
         for tag in tags:
             if (token_id := self.backend.token_to_id(tag)) is not None:
                 self.visible[token_id] = tag
-        self.marker = TagMarker(tag for tag in tags if tag in self.visible.values())
+        self.marker = TagMarker(
+            (tag for tag in tags if tag in self.visible.values()), inner_tags
+        )
         # Lists, as += on a string attribute copies it each time.
         self.run = []
         self.run_text = []
@@ -1131,6 +1134,7 @@ class NativeBackend:
             job.stop_sequences,
             stop_matched,
             () if chat_format is None else chat_format.tags,
+            () if chat_format is None else chat_format.inner_tags,
             None if chat_format is None else chat_format.header_tag,
             job.begun_header,
             chat_format.reasoning_header if job.reasoning_withheld else None,

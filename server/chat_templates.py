@@ -83,12 +83,16 @@ def read_template_file(path):
     return source
 
 
-# What renders in place of an effort the template rejects.
+# What a template that rejects one of the REASONING_EFFORTS renders instead;
+# one that rejects none renders by enable_thinking alone (render_chat_template).
+# Qwen3.8's takes low, medium and xhigh; Qwen4's low, high and xhigh;
+# DeepSeek-V4.1's low, high (its default) and max.
 REASONING_EFFORT_ALIASES = {
     "medium": "high",
     "high": "xhigh",
     "max": "xhigh",
     "minimal": "low",
+    "xhigh": "max",
 }
 # By template source and enable_thinking. An effort is not tried again, as each
 # error Jinja raises keeps its request alive in reference cycles.
@@ -146,12 +150,14 @@ def _least_effort(tokenizer, source):
     return _LEAST_EFFORTS.get(source)
 
 
-def render_chat_template(tokenizer, messages, options):
+def render_chat_template(
+    tokenizer, messages, options, aliases=REASONING_EFFORT_ALIASES
+):
     """Render as requests and the startup probe do, returning the prompt and
     the alias rendered in place of the effort, if any."""
     effort = options.get("reasoning_effort")
     # chat_template_kwargs may set the effort to any JSON value.
-    aliased = isinstance(effort, str) and effort in REASONING_EFFORT_ALIASES
+    aliased = isinstance(effort, str) and effort in aliases
     off = effort == "none" and options.get("enable_thinking") is False
     if not (aliased or off):
         return tokenizer.apply_chat_template(messages, **options), None
@@ -160,7 +166,7 @@ def render_chat_template(tokenizer, messages, options):
     def instead():
         """The prompt and alias rendered in place of the effort rejected."""
         if aliased:
-            alias = REASONING_EFFORT_ALIASES[effort]
+            alias = aliases[effort]
         else:
             alias = _least_effort(tokenizer, source)
         retry = {**options, "reasoning_effort": alias}
@@ -351,9 +357,12 @@ def _generation_description(prompts):
 
 
 def _renderer(tokenizer):
-    def render(source, messages, options):
+    def render(source, messages, options, aliases=REASONING_EFFORT_ALIASES):
         return render_chat_template(
-            tokenizer, messages, {**options, "chat_template": source, "tokenize": False}
+            tokenizer,
+            messages,
+            {**options, "chat_template": source, "tokenize": False},
+            aliases,
         )[0]
 
     return render
@@ -639,13 +648,26 @@ def _effort_options(effort):
 
 
 def _reasoning(render, source):
-    """Whether a request without an effort thinks, the efforts that render
-    differently and the default among them, and the one each effort renders as."""
+    """What the reasoning efforts do to a question's prompt, as /v1/models
+    reports it, and each effort's name there. The report: whether a request
+    that sends none thinks; the efforts besides none that the template
+    renders, and differently, each named by the one of those rendering alike
+    that its alias does not stand in for, none where all render alike; and
+    the one a request that sends none renders like, None where it is none of
+    them. The names: each effort that renders like one of them -> that one.
+    An alias that renders alike stands in for an effort unless the template
+    renders the effort itself and not the alias: xhigh and max are each
+    other's aliases, and a template renders one of them for the other."""
 
-    def rendered(effort):
+    def rendered(effort, aliases=REASONING_EFFORT_ALIASES):
         options = _effort_options(effort)
         return tuple(
-            _outcome(render, source, messages, options)
+            _outcome(
+                lambda *rendering: render(*rendering, aliases),
+                source,
+                messages,
+                options,
+            )
             for messages in ([_ASK], [_SYSTEM, _ASK])
         )
 
@@ -656,11 +678,22 @@ def _reasoning(render, source):
             # An effort the template rejects renders no prompt (_outcome).
             if all(isinstance(prompt, str) for prompt in prompts):
                 groups.setdefault(prompts, []).append(effort)
+
+    def itself(effort):
+        """Whether the template renders this effort without its alias."""
+        return all(isinstance(prompt, str) for prompt in rendered(effort, {}))
+
     names = {}
     if len(groups) > 1:
         for group in groups.values():
             name = next(
-                e for e in group if REASONING_EFFORT_ALIASES.get(e) not in group
+                (
+                    e
+                    for e in group
+                    if REASONING_EFFORT_ALIASES.get(e) not in group
+                    or (itself(e) and not itself(REASONING_EFFORT_ALIASES[e]))
+                ),
+                group[0],
             )
             names |= dict.fromkeys(group, name)
     default = rendered(None)

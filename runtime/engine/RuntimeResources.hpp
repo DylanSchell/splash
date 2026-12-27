@@ -126,6 +126,9 @@ struct RuntimeResourcesConfig {
   StreamedSetting expertMemory;
   // Allows cached reads of streamed experts during decode.
   bool expertFileCache = false;
+  // --route-prior, --route-protect: a decode step's prior for the routed
+  // experts the store holds (model::ExpertStoreOptions::routePrior).
+  ops::MoeRoutePrior routePrior;
   // The target size of the hot block cache for spilled KV; none keeps its floor.
   std::optional<uint64_t> sparseKvMemory;
   // For validation: every request spills if the target can.
@@ -154,12 +157,15 @@ struct ModelFiles final {
   model::LoadedModel target;
 };
 [[nodiscard]] ModelFiles readModelFiles(metal::MetalBackend &backend, const RuntimeResourcesConfig &config,
-                                        const std::shared_ptr<model::SsdReaders> &readers);
-// What a start of `lanes` lanes plans its stores from, as if no SSD cache took writes.
+                                        const std::shared_ptr<model::SsdReaders> &readers,
+                                        const ops::ExecutionPlans &operators);
+// What a start of `lanes` lanes plans its stores from, as if no SSD cache took writes. expertSlotSizes: the sizes
+// the routed experts' layouts share (model::ExpertStoreOptions::slotSizes).
 [[nodiscard]] StreamedMemoryInputs streamedMemoryInputs(const RuntimeResourcesConfig &config, const ModelFiles &files,
                                                         const DeviceCapabilities &device,
                                                         const ops::ExecutionPlans &operators,
-                                                        uint32_t requestedContextTokens, uint32_t lanes);
+                                                        uint32_t requestedContextTokens, uint32_t lanes,
+                                                        uint32_t expertSlotSizes);
 
 // A refused allocation by its reason, a command that ran out of GPU memory, or an internal failure.
 [[nodiscard]] protocol::StartFailureKind startFailureKind(const std::exception &error) noexcept;

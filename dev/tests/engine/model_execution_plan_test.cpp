@@ -3,6 +3,8 @@
 #include "TestFamilies.hpp"
 #include "TestLanes.hpp"
 #include "TestModel.hpp"
+#include "model/DeepSeek41.hpp"
+#include "model/DeepSeek41.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/QwenTargetLoader.hpp"
@@ -49,6 +51,11 @@ ops::ExecutionPlans plansOf(uint32_t family = 10, uint32_t cores = 20,
   device.memoryBytesPerSecond = kBytesPerSecondPerCore * cores;
   return ops::ExecutionPlans(device, int8);
 }
+
+// A family's layout check: its architecture's own where it has one, else the
+// Qwen hybrid's.
+template <class Layout> void requireLayout(const Layout &layout) { model::requireQwenLayout(layout); }
+void requireLayout(const model::DeepSeek41Layout &layout) { model::requireDeepSeek41Layout(layout); }
 
 template <class Weights>
 model::DFlashDraftLayout draftOf() {
@@ -923,7 +930,7 @@ void checkGdnWidths() {
           "packed GDN rows without the gates reached arena sizing");
   // A layer's decode tape is sized as the GDN decode reads it, and is none without GDN layers.
   model::forEachFamily([](const auto &family) {
-    model::requireQwenLayout(family);
+    requireLayout(family);
     const model::GdnStateLayout state = family.gdnStateLayout();
     require(family.gdnLayerCount() ? state.tapeLayerBytes() == ops::gdnTapeLayerBytes(test::gdnShape(family))
                                    : !state.tapeBytes(),
