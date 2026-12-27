@@ -217,7 +217,7 @@ local paths of the options that take one, such as `--model-dir`.
 | `--mmproj` | None | A local GGUF target's vision projector; requires `--model-dir`. |
 | `--lora` | None | A local PEFT LoRA adapter directory for a Hub or local model. Splash applies the adapter at runtime. See [LoRA adapters](models.md#lora-adapters). |
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
-| `--draft-model` | The family's released DFlash2 draft | A repository or local directory with compatible DFlash2 weights. Muse Glimmer also accepts Meta's packed INT4 assistant. See [drafts](models.md#drafts). |
+| `--draft-model` | The family's released DFlash2 draft, for DeepSeek-V4.1-Flash its release's DSpark drafter, none for a family without one | A repository or local directory with compatible DFlash2 weights (Muse Glimmer also accepts Meta's packed INT4 assistant); DeepSeek-V4.1-Flash's DSpark GGUF (a repository holding one `dspark*.gguf` at its root, or a local file); or `none` to decode without a draft, each cycle verifying its lanes' anchors and the chains the host proposes for them. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft repository's default branch | A draft branch, tag or commit; a 40-hex commit pins the draft ([Revisions](#revisions)). |
 | `--language-only` | Off | Skip vision loading; image and PDF input is rejected. See [vision](models.md#vision). |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does; a source checkout's build uses only installed packages and local wheel directories listed in `PIP_FIND_LINKS`. It ignores pip configuration files and other pip environment settings. See [revisions](#revisions). |
@@ -233,11 +233,13 @@ local paths of the options that take one, such as `--model-dir`.
 | `--kv-format` | `int8` | All models support `int8` and `bf16`. For [4-bit KV](#kv-cache-precision), use `nvfp4` on Qwen4-35B-A3B or `q4_gs32_zpf16` on Muse Glimmer. |
 | `--state-format` | `fp32` | Recurrent state storage: `fp32`, or `bf16`, half the size, which lets memory run [more requests at once](#many-requests-at-once). See [state precision](#state-precision). |
 | `--cached-states` | `int8` | Cached recurrent state storage: `int8` codes, or `exact`, in `--state-format`'s precision. See [state precision](#state-precision). |
-| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. See [PLE table streaming](#ple-table-streaming). |
+| `--ple-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: read the PLE n-gram table from the SSD through a host row cache of this size, e.g. `2G`; `off` loads the whole table, 28.8 GB of Flash-Next's IQ4_NL GGUF and 11.5 GB of Qwen4-35B-A3B's. Auto streams it through a cache of at most the rows of a 128K-token prompt, less where memory is short. DeepSeek-V4.1-Flash's Engram tables always stream this way, and `off` is refused. See [PLE table streaming](#ple-table-streaming). |
 | `--ple-file-cache` | `auto` | A streamed PLE table (Qwen3.8-Flash-Next, Qwen4-35B-A3B), MLX or GGUF: `on` reads its rows through the macOS file cache while macOS reports normal memory pressure, `auto` only a table with separate code, scale and bias planes on a Mac of 48 GB or more, while its file cache is also above its floor, and as `off` otherwise, so that a row read before, by this server or an earlier one, is a copy of its kept pages instead of SSD reads (three a row of an MLX checkpoint, one of a GGUF); the pages are outside `--max-memory`, macOS takes them back as other file pages, and they are dropped under memory pressure. `off` reads every row uncached. See [PLE table streaming](#ple-table-streaming). |
 | `--num-experts` | The model's | MoE targets: the routed experts each token uses, in place of the model's configuration, e.g. `16`; a positive count up to the model's routed experts, which a pruned release states. Above its trained top-k is allowed but changes answers; a routing scale of a trained top-k's own (Inkling-2-Mini's 8) accepts only that count; the target's draft is not MoE and keeps its own. |
 | `--expert-memory` | Auto | MoE targets: the memory routed experts keep, e.g. `16G`; they stream through a store of exactly this size, which neither grows nor gives memory back, and read the other experts from the SSD when a step routes them; a size that holds every expert, or `off`, loads them all. Auto loads them all where memory holds them, else gives them what the context leaves, given back down to their floor while requests need it. See [streamed experts](#streamed-experts). |
 | `--expert-file-cache` | `off` | Streamed routed experts (a MoE target under `--expert-memory` auto or a size): `on` reads the experts a decode step waits for through the macOS file cache while macOS reports normal memory pressure, so that an expert read before, by this server or an earlier one, is a copy of its kept pages instead of an SSD read; read-ahead and prefill read uncached, as with `off`. The pages are outside `--max-memory`, can approach the size of the expert files, macOS takes them back as other file pages, and they are dropped under memory pressure. A read that finds no page can take longer than an uncached one. See [streamed experts](#streamed-experts). |
+| `--route-prior` | `0` | MoE targets whose routed experts stream and whose router is biased (DeepSeek-V4.1): what each generated token's routing adds to the score of every expert the store holds, below 1, so that close choices take an expert in memory instead of reading one from the SSD; the weights stay the experts' own, and prompts route exactly. See [streamed experts](#streamed-experts). |
+| `--route-protect` | `0` | The highest-scoring experts of each token, this many, that `--route-prior` leaves as exact routing picks them. |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for the KV blocks read back from the SSD for requests whose KV is there, e.g. `1200M`; never below its floor; auto takes the memory the history staging already sets aside. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before the engine unwires its memory and frees the weights, its steps' scratch and the prefix cache's memory, writing the cache to the SSD cache first; the next request restores the weights and the scratch and reads back what it reuses. Without the SSD cache, or where it takes no more writes, the cache is dropped and the next turn prefills it again. `off` keeps all of it, though `POST /v1/memory/release` still frees the weights, the scratch and the cache. The state buffers a burst of requests leaves idle go back after 10 s without a request, whatever this is set to ([memory rules](internals.md#memory-rules)). See [weight loading](internals.md#weight-loading). |
 | `--max-cache-disk` | `auto` | SSD quota for cached KV pages and states: `auto` follows the volume, a quarter of its free space beyond a floor of 10 GiB (5% of a volume under 200 GiB), at most 32 GiB; a size such as `16G` is held as given while the volume keeps that floor; `0` turns the cache off. Kept for the session, or across restarts with `--persistent-cache`. See [SSD cache](#ssd-cache). |
@@ -862,10 +864,10 @@ where KV can spill to the SSD cache every one but those lent to it. With
 tables, rounded to whole slots and chunks, which startup says where they differ:
 its cap and its floor both, so it neither grows nor gives memory back, and the
 context and KV take the rest of the budget. A SIZE below every expert streams
-them even where memory holds them all. A store holds at least a layer's experts
-of each format mix and every expert of a layer whose mix no other layer shares;
-the engine refuses a SIZE below that, and `--expert-memory off` loads every
-expert, as a SIZE that holds them all does.
+them even where memory holds them all. A store holds at least a layer's experts,
+in slots of the widest expert's size, which every layer's experts share
+whatever formats a layer mixes; the engine refuses a SIZE below that, and
+`--expert-memory off` loads every expert, as a SIZE that holds them all does.
 
 - Each MoE layer of a command loads the experts its rows route that are not
   resident: after the layer's routing, a host step of the command claims
@@ -875,15 +877,18 @@ expert, as a SIZE that holds them all does.
   decode step's, go first), and reads them from their
   files into a staging of a decode cycle's experts on the engine's SSD
   readers, and a repack kernel writes them into their slots before the expert
-  passes over them run. A load of at most 32 rows (a decode step's under
-  `--verify-rows auto` up to 24 lanes, or a prompt chunk's) is one such
-  round; a longer command's loads, a decode step's past 24 lanes and a
-  `--verify-rows all` step's of five lanes or more among them, take as many
-  rounds as its rows may route experts, each staging half of the staging
-  while the other half is read ahead. The kernels find every routed expert
-  through a table of its slot and the chunks that hold its slots, so resident
-  experts, one chunk of every expert, and streamed experts run the same
-  kernels.
+  passes over them run; its threads take the consecutive rows of a tile of the
+  planes, each a native block of its row, so a simdgroup writes each group's
+  places in one piece (a DeepSeek-V4.1-Flash decode cycle's repacks of its
+  IQ1_S experts on a 48 GB M4 Pro: 15 instead of 19.5 ms). A load of at most
+  32 rows (a decode step's under `--verify-rows auto` up to 24 lanes, or a
+  prompt chunk's) is one such round; a longer command's loads, a decode step's
+  past 24 lanes and a `--verify-rows all` step's of five lanes or more among
+  them, take as many rounds as its rows may route experts, each staging half
+  of the staging while the other half is read ahead. The kernels find every
+  routed expert through a table of its slot and the chunks that hold its
+  slots, so resident experts, one chunk of every expert, and streamed experts
+  run the same kernels.
 - For ordinary block weights, grouping puts the tiles of resident experts
   first and those a load brings last (their slot-table entry is marked absent). A
   command's expert passes over the resident ones and the shared expert, those of
@@ -932,7 +937,8 @@ expert, as a SIZE that holds them all does.
   hold its 104 GB.
 - While the GPU repacks a round or runs a layer, the next round's experts or
   the next block's likely experts are read ahead: those the next block's
-  router picks from this block's input in a load of a cycle's rows; after the
+  router picks from this block's input in a load of a cycle's rows (by its
+  selection bias too, where it has one, as DeepSeek-V4.1's has); after the
   last repack of a load that routes nearly every expert of its block, one more
   host step reads as many of the next block's as the staging holds. A load takes the read-ahead over without
   waiting for its reads of experts it does not route unless the round needs
@@ -947,12 +953,15 @@ expert, as a SIZE that holds them all does.
   A decode step loads and predicts only the experts its lanes' rows route, none
   of a row of no lane ([Drafts](models.md#drafts)); the selector writes those
   rows before the step's load.
-- Experts of one format share their slots, held in chunks, each a buffer of
-  its own of at most the device's largest buffer (`maxBufferLength`). One
-  chunk holds each format's floor: under auto every slot but those lent to it
-  when KV can spill to the SSD cache, else 85% of them, or every slot of the store
-  `--expert-memory SIZE` sizes; the rest lie in chunks of about 1 GiB, or of an
-  eighth of what is lent where that is less
+- Every layer's experts share the slots of one size, the widest expert's: a
+  slot keeps all of an expert's planes together, so experts of any formats
+  take any slot, and the kernels read a slot's expert at its place in its
+  chunk times that size (`ops::ExpertChunks::slotBytes`). The slots lie in
+  chunks, each a buffer of its own of at most the device's largest buffer
+  (`maxBufferLength`). One chunk holds the floor: under auto every slot but
+  those lent to it when KV can spill to the SSD cache, else 85% of them, or
+  every slot of the store `--expert-memory SIZE` sizes; the rest lie in chunks
+  of about 1 GiB, or of an eighth of what is lent where that is less
   (more where they would take more than 47, since the expert kernels' address
   table holds at most 48 chunks), the last of fewer slots; a floor larger than
   the device's largest buffer takes the elastic chunks it needs too. The kernels
@@ -963,13 +972,12 @@ expert, as a SIZE that holds them all does.
   because each one a decode encoder makes resident costs GPU time: 36 chunks
   of about 512 MiB cost a streamed decode cycle 2.3% of its GPU time on the
   M5 Max, about 0.065% a chunk. A store whose floor is all of it has no
-  elastic chunk. With a floor of 0.85, a format that starts at its cap has
+  elastic chunk. With a floor of 0.85, a store that starts at its cap has
   about one elastic chunk per 6.7 GiB of its slots (0.15 of them, in chunks of
   about 1 GiB), one where they are less, so a 17.2 GiB store, a floor and 3
-  elastic chunks, costs about 0.25%; one that starts below its
-  cap has as many of the cap's chunks as the slots above its lower floor take,
-  at most 7 in a store under 6.7 GiB. A size of one block (layers in formats
-  of their own) is one chunk of every expert.
+  elastic chunks, costs about 0.25%; one that starts below its cap has as many
+  of the cap's chunks as the slots above its lower floor take, at most 7 in a
+  store under 6.7 GiB. A store of one MoE layer is one chunk of every expert.
 - A load of a cycle's rows keeps the GPU awake through its host step
   ([Host steps](internals.md#host-steps)), so the work after a load starts at once and at
   full clocks rather than after the GPU's wake-up.
@@ -1047,6 +1055,17 @@ expert, as a SIZE that holds them all does.
   weights and restored with them: its floor and staging, as the request
   waiting needs them; its elastic chunks come back afterwards as above, a
   chunk at a time ([Weight loading](internals.md#weight-loading)).
+- `--route-prior PRIOR` trades routing accuracy for SSD reads where a biased
+  router routes (DeepSeek-V4.1): each decode step's selection, and its
+  prediction of the next layer's routes, ranks every routed expert the store
+  holds by its score plus PRIOR (0 to below 1, the default 0 routes exactly),
+  so that a close choice takes an expert already in memory instead of one the
+  SSD would bring. The routing weights stay the selected experts' own, and a
+  prompt's chunks route exactly. `--route-protect RANKS` keeps each token's
+  RANKS highest-scoring experts as the exact routing picks them, the prior
+  choosing among the rest. With a prior a token's experts depend on what the
+  store holds, so greedy answers can differ between runs and from a run that
+  holds every expert.
 - `/status` reports the store under `streamed_experts`: its bytes at its cap
   and at its floor (`cap_bytes`, `floor_bytes`, counted as `--expert-memory`
   counts them), its live chunks and those at the cap (`chunks`,
@@ -1824,7 +1843,7 @@ nothing that turns thinking off, renders the least effort it takes, the first
 of `minimal`, `low`, `medium`, `high`, `xhigh` and `max` it renders, which is
 then `none`'s alias. Qwen4's templates take `xhigh`, `high`, `low` and `off` alone,
 so on Qwen4 `medium` renders as `high`, `max` as `xhigh`, `minimal` as `low`
-and `none` as `off`. The server logs the first request of each effort served
+and `none` as `off`; DeepSeek-V4.1's knows `low`, `high` and `max` alone. The server logs the first request of each effort served
 as its alias, as
 `Reasoning effort · medium is served as high: the chat template of <model> rejects medium`,
 and `/status` lists each such effort with its alias as

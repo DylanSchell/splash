@@ -145,7 +145,10 @@ U+0000 in any of them reaches the model as U+FFFD, as a lone surrogate does: a
 template may delete the character, and with it what kept a tag apart. A
 history tool call whose `arguments` are not a JSON object,
 such as one the output limit cut, is kept as text, so the conversation
-continues. `n` other than 1, `logprobs: true` and a `top_logprobs` return 400.
+continues, and so is one whose name the chat template refuses, as DeepSeek's
+refuses a name that holds `::` more than once: a model that calls tools
+freely may call one by any name, and the call returns as written.
+`n` other than 1, `logprobs: true` and a `top_logprobs` return 400.
 
 `POST /v1/completions` serves OpenAI's legacy text completions. `prompt` is one
 string, which the loaded tokenizer encodes as a raw prompt, adding its own
@@ -756,8 +759,12 @@ syntax ([chat formats](models.md#chat-formats)). In Qwen's XML a call opens at
 `\n</parameter>\n` where the next parameter, `</function>` or `</tool_call>`
 follows; in Flint's GLM tags a call opens at `<tool_call>`, the function's name
 follows it up to the first tag, and a value ends at `</arg_value>` where the
-next `<arg_key>` or `</tool_call>` follows. A value may hold the tags in any
-other order, as a file an agent writes may. Tags written otherwise are text.
+next `<arg_key>` or `</tool_call>` follows; in DeepSeek's DSML a call opens at
+`<｜DSML｜ invoke name="`, its name ends at the quote, a parameter's name ends
+at `" string="true">` or `" string="false">`, and a value ends at
+`</｜DSML｜ parameter>` and the newline where the next parameter or
+`</｜DSML｜ invoke>` follows. A value may hold the tags in any other order, as
+a file an agent writes may. Tags written otherwise are text.
 Muse Glimmer's call is a message of its own to the function,
 `<|start|>assistant to=NAME<|message|>`, whose recipient names it, its
 arguments in a block, `<atem:function_calls>`,
@@ -821,11 +828,16 @@ Besides:
   it in `reasoning_content`, Responses in a `reasoning` item and Messages in a
   `thinking` block after the call's. An opening there that opens no call is
   reasoning, as is every opening in the reasoning of the other formats, Flint's,
-  Inkling 2's and Muse Glimmer's.
+  Inkling 2's, Muse Glimmer's and DeepSeek's;
+- DeepSeek's block of calls, `<｜DSML｜ calls>` to `</｜DSML｜ calls>`, is dropped
+  from the content with the blank line its template sets before it, and a value
+  marked `string="false"` reads as the JSON it spells where its schema gives it
+  no type (a declared type decides as for any family).
 
 `dev/tests/server/test_tool_call_reading.py` holds model outputs with the calls
 and content they read as, and `dev/tests/server/test_chat_formats.py` Flint's,
-Inkling 2's and Muse Glimmer's.
+Inkling 2's and Muse Glimmer's, and `dev/tests/server/test_deepseek_format.py`
+DeepSeek's.
 
 A strict tool's schema is checked against its JSON Schema dialect on arrival,
 and every tool's arguments are framed through schema composition and local
@@ -863,6 +875,10 @@ A tool's name is written in its calls' tags and read back from them, so it
 holds 1 to 256 characters in Unicode NFC, which a tokenizer such as Qwen's
 keeps text in, other than `<`, `>`, line breaks and lone surrogates, and does
 not start or end with whitespace; a `tool_reference` names a tool the same way.
+Where DeepSeek's DSML lays the calls out, a tool's name also holds neither
+`｜DSML｜`, which opens each of its tags, nor the quote a function's name ends
+at, nor `::` more than once, as its template reads the text before the first
+`::` as the tool's namespace; the 400 names the tool.
 A Chat tool or named `tool_choice` that gives no `type` is a function. A
 Responses `namespace` function or custom tool goes by `namespace__name`, a
 named `tool_choice` names it by its `namespace` and `name`, and its calls come
@@ -1375,7 +1391,7 @@ fields; additional fields may be added:
 | `memory_plan.budget.cached_states_bytes` | Of the dynamic budget, the room kept for cached states beside one request's K/V where the routed experts stream: as many states as the K/V capacity holds the tails of (a windowed layout's), taken from the experts, so that the K/V reaches its capacity with them held; or one state's, taken from the PLE table's row cache where nothing else leaves it; 0 otherwise |
 | `ane_ffn.state`, `share`, `minimum_rows`, `reason` | The prefill FFN's [Neural Engine split](internals.md#neural-engine-prefill): `split` while it serves, or pauses after a loss to the GPU alone, which only the log tells, over commands of `minimum_rows` rows or more, at most `share` of the FFN's channels (where commands of two steps take a larger share than those of one, `reason` gives both); `off` when the start left the GPU alone (`share` and `minimum_rows` 0); `stopped` once it stopped while serving, until the engine restarts. `reason` is the start's outcome, or why the split stopped |
 | `ane_ffn.split_commands`, `evaluations`, `ane_ms`, `reruns` | Prefill units (a command, or one pass of it) the split ran since engine start, the Neural Engine's evaluations in them and its milliseconds over them (each evaluation's from the GPU's signal to start it, or the report of the one before it where that is later, to its report); and the chunks the GPU ran again alone after the split's work for them failed |
-| `verify_rows` | The rows decode cycles verify ([drafts](models.md#drafts), `--verify-rows`): `auto` where each cycle's step is the one of the most expected accepted tokens per measured cost, with what its cycles show a long history adds to it, every row of which its lanes' trees fill is verified, or, where the target's experts stream, each cycle verifies the rows whose chance of a token is worth their time by its cycles' cost line (the default), `all` where each verifies up to eight rows a request, whatever output it has left (`--verify-rows all`) |
+| `verify_rows` | The rows decode cycles verify ([drafts](models.md#drafts), `--verify-rows`): `auto` where each cycle's step is the one of the most expected accepted tokens per measured cost, with what its cycles show a long history adds to it, every row of which its lanes' trees fill is verified, or, where the target's experts stream, each cycle verifies the rows whose chance of a token is worth their time by its cycles' cost line (the default), `all` where each verifies up to eight rows a request, whatever output it has left (`--verify-rows all`). A model without a draft (`--draft-model none`) reports the same two: its cycles verify each lane's anchor and the chain the host proposes for it |
 | `step_residual_ms` | Under `--verify-rows auto`, for each lane count whose decode steps a start measures (`b1` to `b8`, then `b16` and `b32` below the start's lanes, and the start's lanes), its decode cycles' wall time, at most twice their predicted cost, less that cost, a mean in which each cycle counts a 64th less than the one after it; a count memory kept from its measurement has its cycles priced from the widest measured one. `null` before such a cycle, and where the target's experts stream or under `--verify-rows all` |
 | `model_timing.prefill.last_gpu_ms`, `total_gpu_ms` | GPU time of the last prefill command (of one in passes, its last pass), and of all since engine start, warmup included: each from its first Metal command buffer's start to its last one's end, so with the Neural Engine split it spans the GPU's waits on the Neural Engine; a chunk's image encodes, a command of their own ahead of it, add theirs, as a chunk run again adds the rerun's |
 | `metrics.decode_tokens_per_second` | Aggregate native decode throughput, not a request's end-to-end rate |

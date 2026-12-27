@@ -57,7 +57,7 @@ GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &i
                                    gguf::Float16Weights weights, bool ignoreExpertUsedCount)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
                    [planned] { planned->source.checkUnchanged(); }, plan.layerImages, plan.firstMoeLayer,
-                   std::move(table), experts, weights),
+                   std::move(table), experts, weights, plan.directory),
       planned_(std::move(planned)) {
   gguf::PlanOptions options = readingValues(planOptions());
   options.ignoreExpertUsedCount = ignoreExpertUsedCount;

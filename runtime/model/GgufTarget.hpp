@@ -6,6 +6,8 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "model/ExpertStore.hpp"
@@ -20,11 +22,15 @@ namespace splash::model {
 // (NAME-0000K-of-0000N.gguf, K = 1..N) in split order.
 [[nodiscard]] std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory);
 
-// The images, from a GGUF's metadata with what streams: the layers' first.
+// How a family's GGUFs plan (GgufTargetLoader): its images, from a GGUF's
+// metadata with what streams, its layer images first, `layerImages` of them,
+// the first MoE layer's `firstMoeLayer`, each a component of `directory` of
+// the model (draft/ for a draft's, DSpark's).
 struct GgufTargetPlan final {
   uint32_t layerImages = 0;
   uint32_t firstMoeLayer = 0;
   std::function<std::vector<gguf::Image>(const GgufFile &, gguf::PlanOptions)> images;
+  std::string directory = "target/";
 };
 // For families gguf::planImages plans; a family that plans its own declares an overload beside its layout.
 template <class Layout> [[nodiscard]] GgufTargetPlan ggufTargetPlan(const Layout &layout) {
@@ -46,6 +52,12 @@ public:
   // None when the table loads.
   [[nodiscard]] std::optional<StreamedTable> streamTable() const;
   [[nodiscard]] const GgufFile &file() const noexcept { return planned_->source.file(); }
+  // The row store's options of a streamed table, its memory none where the
+  // table loads: a family whose table lies in a file of its own
+  // (DeepSeek-V4.1's Engram) streams it through them.
+  using TargetImages::tableOptions;
+  // The input rotation of a Prism ML GGUF, which planImages checked names
+  // every quantized tensor of the target and its token table.
   [[nodiscard]] const std::optional<GgufRotation> &rotation() const noexcept { return file().rotation(); }
 
 private:

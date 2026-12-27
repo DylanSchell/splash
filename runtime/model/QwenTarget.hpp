@@ -122,7 +122,9 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
     shape.trellisExperts = moeTrellisExperts;
     return shape;
   }
-  // Ascending target layer ids.
+  // The target layer ids whose rows the DFlash2 draft reads, ascending; of
+  // DeepSeek-V4.1, the layers at whose input DSpark reads the mean of the
+  // streams.
   std::array<uint32_t, ExecutionLimits::maximumDraftTargetLayers> captureLayerValues{};
   uint32_t captureLayerCount = 0;
   kv::Layout kvLayout{};
@@ -132,6 +134,10 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   std::vector<ops::ProjectionShape> prefillProjections;
   std::vector<ops::ProjectionShape> decodeProjections;
   std::vector<ops::ProjectionShape> gateUpProjections;
+  // The scratch of a draft that keeps its own, DSpark's
+  // (DSparkDraft::scratchBytes), where its files planned it before it loads
+  // (plannedTargetGeometry); zero otherwise.
+  uint64_t draftScratchBytes = 0;
 
   void include(const ops::Projection &projection) { decodeProjections.push_back(projection.shape()); }
   void finish(std::span<const ops::BlockMoeWeights *const> moeBlocks, const ops::Projection &logits);
@@ -161,12 +167,25 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   }
   // The mixers of a hyper-connected target write to a branch in its own scratch instead.
   [[nodiscard]] constexpr bool mixersAddToHidden() const noexcept { return !hyperConnections; }
+  // Whether the attention layers run the runtime's paged attention
+  // (ops::PagedAttention) on its arenas' attention tensors; DeepSeek-V4.1's
+  // latent attention runs on its target's own scratch instead, and the
+  // arenas hold none of them.
+  [[nodiscard]] constexpr bool pagedAttention() const noexcept { return !deepseek.present(); }
   [[nodiscard]] constexpr ops::GdnShape gdnShape() const noexcept {
     return {gdnKeyHeads, gdnValueHeads, gdnHeadDimension,
             convolutionDimension, packedGdnWidth, gdnSigmoidGate};
   }
-  // Assumes a layout that was checked when the target loaded. A target without GDN layers has no GDN shape; a MoE
-  // target with leading dense layers needs gate and up projections too.
+  // The layout itself was checked by requireQwenLayout when the target
+  // loaded (DeepSeek-V4.1's by requireDeepSeek41Layout, whose pages hold its
+  // KV sources' compressed groups and its cells its windows alone). The draft
+  // reads 1 to ExecutionLimits::maximumDraftTargetLayers of its layers,
+  // ascending, or its head's rows past them where it reads layer inputs
+  // (draftReadableLayers), and a model without a draft none. A target without
+  // GDN layers has no GDN shape.
+  // The projection lists hold every projection the weights dispatch, which
+  // each have sizes; a target with dense FFNs, a MoE target's leading layers
+  // too, holds their gate and up projections.
   [[nodiscard]] bool valid() const noexcept {
     const auto sized = [](const std::vector<ops::ProjectionShape> &shapes) {
       return !shapes.empty() && std::all_of(shapes.begin(), shapes.end(), [](const auto &shape) {
@@ -174,12 +193,17 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
       });
     };
     const auto captured = [&] {
-      if (!captureLayerCount || captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
+      if (!captureLayerCount) return true;
+      if (captureLayerCount > ExecutionLimits::maximumDraftTargetLayers) return false;
       const auto ids = captureLayers();
       return std::ranges::adjacent_find(ids, std::ranges::greater_equal{}) == ids.end() &&
              ids.back() < draftReadableLayers() && (!draftReadsNextMix || hyperConnected());
     };
     const bool dense = intermediateSize && sized(gateUpProjections);
+    if (deepseek.present())
+      return captured() && !stateLayout.layers && kvLayout.attentionLayers == deepseekKvSources() &&
+             kvLayout.kvHeads == 1 && kvLayout.headDimension == attentionHeadDimension && sized(prefillProjections) &&
+             sized(decodeProjections) && moeBlockShape().valid();
     return captured() && stateLayout.layers + kvLayout.attentionLayers == layers &&
            (!stateLayout.layers || gdnShape().valid()) &&
            kvLayout.kvHeads == attentionKvHeads &&

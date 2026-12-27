@@ -134,7 +134,7 @@ shell, until **Stop** or the app's end. Each has a log in the drawer. Where no
 ComfyUI is found the app asks for its folder. The app keeps the launch options in
 `LaunchOption.all`. It sets the model and offline mode itself. The command
 line also offers `--revision`, `--draft-revision`, `--reasoning-effort`,
-`--generation` and `--generation-adapters`.
+`--generation` and `--generation-adapters`, `--route-prior` and `--route-protect`.
 
 ### Memory and launch options
 

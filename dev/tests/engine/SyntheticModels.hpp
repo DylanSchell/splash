@@ -66,12 +66,14 @@ inline PlannedModel plannedModel(model::DraftAttentionHeads draftHeads = {}) {
   return result;
 }
 
-// A model under root whose weights load, which nothing but the host refuses.
+// A model under root whose weights load, which nothing but the host
+// refuses; without `draft` it is installed without its draft (--draft-model none).
 inline engine::RuntimeResourcesConfig loadableConfig(const char *metallibPath, const std::filesystem::path &root,
                                                      const std::string &name,
                                                      model::DraftAttentionHeads draftHeads = {},
-                                                     SyntheticFill fill = SyntheticFill::Zeros) {
-  const PlannedModel planned = plannedModel(draftHeads);
+                                                     SyntheticFill fill = SyntheticFill::Zeros, bool draft = true) {
+  PlannedModel planned = plannedModel(draftHeads);
+  if (!draft) planned.draft = {};
   static_cast<void>(test::writeSyntheticModel(root, planned.target, planned.draft, planned.vision, fill));
   engine::RuntimeResourcesConfig config;
   config.metallibPath = metallibPath;

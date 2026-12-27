@@ -1,8 +1,55 @@
-# Splash
+# Splash for DeepSeek-V4.1-Flash
 
-[![CI](https://github.com/incoai/splash/actions/workflows/ci.yml/badge.svg)](https://github.com/incoai/splash/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#quick-start)
+[![Platform](https://img.shields.io/badge/platform-Apple%20silicon-black.svg)](#deepseek-v41-flash-quick-start)
+
+**An unofficial fork of [Splash](https://github.com/incoai/splash) that serves
+DeepSeek-V4.1-Flash on a Mac.**
+
+This repository adds DeepSeek-V4.1-Flash (the 1017 and 1214 releases) and its
+DSpark block drafter to Splash, Inco AI's inference engine for Apple silicon.
+Its 1.75-bit GSQ-RCO build runs on a 48 GB Mac: the routed experts and the
+Engram tables stream from the SSD, the rest stays in memory. Everything else
+Splash serves works as upstream, merged up to Splash 1.8.2.
+
+It is not affiliated with or endorsed by Inco AI. The same work was offered
+upstream as [incoai/splash#619](https://github.com/incoai/splash/pull/619).
+
+## DeepSeek-V4.1-Flash quick start
+
+You need an Apple M3 or newer with macOS 26.4 or later, Xcode 26 or newer with
+its Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`), Python
+3.12–3.14 and about 250 GB of free disk space. The upstream app and Homebrew
+package do not include DeepSeek; build from this checkout:
+
+```bash
+git clone https://github.com/Thomas-Zenkel/splash-deepseek.git
+```
+
+```bash
+cd splash-deepseek
+```
+
+```bash
+./splash serve --model AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M --route-prior 0.1
+```
+
+The first start builds the engine and downloads the model (231.5 GB) and the
+DSpark drafter (8 GB), which a 1214 or 1017 target drafts with unless
+`--draft-model` names another or `none`. Without it the experts get more
+memory, but on a 48 GB Mac decoding is about 7% slower.
+
+`--route-prior 0.1` lets near-ties in the router take an expert already in
+memory instead of reading one from the SSD. On a 48 GB M4 Pro it decoded
+about 21% faster with DSpark (7.5 to 9.1 tok/s) and 12% faster without,
+at +0.05% perplexity (±0.38%) in teacher-forced decoding. Greedy answers then
+depend on what the store holds; leave it out (the default, 0) for exact
+routing. See [`--route-prior`](docs/server.md#streamed-experts).
+See [DeepSeek-V4.1-Flash](#deepseek-v41-flash) below for the other builds.
+
+---
+
+The rest of this page is upstream's description of Splash.
 
 **A local inference engine for Apple silicon, built around the model.**
 
@@ -99,6 +146,34 @@ Splash automatically selects a matching DFlash2 draft for each model below.
 | Qwen3.8-Flash-Next | [`ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF:Q2_0`](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main) | [`mlx-community/Qwen3.8-Flash-Next-4bit`](https://huggingface.co/mlx-community/Qwen3.8-Flash-Next-4bit/tree/main) |
 | Flint | [`unsloth/flint-GGUF:UD-Q4_K_XL`](https://huggingface.co/unsloth/flint-GGUF/tree/main) | [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit/tree/main) |
 | Inkling-2-Mini | [`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/tree/main) | [`mlx-community/Inkling-2-Mini-4bit`](https://huggingface.co/mlx-community/Inkling-2-Mini-4bit/tree/main) |
+| DeepSeek-V4.1-Flash | [`AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF:IQ1_M`](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF/tree/main/IQ1_M) | — |
+
+### DeepSeek-V4.1-Flash
+
+This fork also serves DeepSeek-V4.1-Flash: the 1214 release as above, and the
+1017 release as `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF:IQ1_M`. It
+reads llama.cpp's layout of the model's GGUFs (b11870 and newer). The model
+has no DFlash2 draft; it drafts with its own block drafter, DSpark, from the
+release its repository's name holds: `unsloth/DeepSeek-V4.1-Flash-1214-GGUF`
+for 1214 and `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` for 1017. `--draft-model`
+names another (or a local `dspark-*.gguf`), and `none` decodes without one, as
+a target whose name holds neither release does. The 1017 drafter does not fit
+1214.
+
+The IQ1_M builds (about 121 GB of weights) stream their routed experts from
+the SSD, and their Engram tables (110.6 GB, one part of the split GGUF) always
+stream. A 48 GB Mac (M4 Pro) serves the 1214 build at about 8 tokens per
+second without a drafter (7.8–8.3 tok/s over 400-token answers) and 8.4 with
+DSpark, whose 8 GB the experts then lack: about 4% faster there, more with
+memory to spare ([drafts](docs/models.md#drafts)). With `--route-prior 0.1`,
+measured ABBA over 3 prompts × 5 runs of 256 tokens, DSpark decoded at 9.4
+tok/s against 8.8 without (+7%, 11% less GPU time a token). With DSpark on a 48 GB Mac
+the experts' seven sizes share uniform slots of two sizes, 6.9 and 8.3 MiB,
+which hold 11% more experts than one size in the same memory and decoded at 9.9
+tok/s against 9.0 (ABBA as above, both with DSpark, `--route-prior 0.1` and a 16 GiB
+store). The smallest store, of one size, holds one block's experts; `--expert-memory`
+fixes the store's size for comparisons.
+Larger builds (IQ2_XXS, IQ2_XS) load too and read more from the SSD per token.
 
 Use `--model OWNER/REPO:VARIANT` to select a GGUF variant.
 
@@ -218,6 +293,7 @@ ship precompiled, with no Xcode or local tuning required.
 
 - [What’s new in Splash 1.9.2](docs/release-notes/1.9.2.md)
 - [Documentation](docs/README.md): configuration, API, internals, building, and testing.
-- [Issues and feedback](https://github.com/incoai/splash/issues)
+- [Issues and feedback on the DeepSeek port](https://github.com/Thomas-Zenkel/splash-deepseek/issues);
+  for Splash itself, [upstream's issues](https://github.com/incoai/splash/issues)
 - [Apache-2.0](LICENSE). GGUF kernels include MIT-licensed material from
   llama.cpp; see [third-party notices](THIRD_PARTY_NOTICES). Model weights keep their own licenses.

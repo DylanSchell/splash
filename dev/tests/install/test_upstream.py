@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -30,8 +31,10 @@ from dev.tests.installer_fixtures import (
     CONFIGS,
     DENSE,
     DRAFT_COMMIT,
+    DRAFTLESS,
     FLINT,
     GGUF_CONFIGS,
+    GGUF_ONLY,
     INKLING,
     ISTA,
     ISTA_FIRST,
@@ -116,7 +119,7 @@ class UpstreamTest(unittest.TestCase):
         return output.getvalue(), warnings.getvalue()
 
     def test_every_family_names_its_own_draft_repository(self):
-        repos = [family.draft_repo for family in families.FAMILIES]
+        repos = [family.draft_repo for family in families.FAMILIES if family.draft_repo]
         # The drafts a family named before are no family's now.
         repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
         for repo in repos:
@@ -243,8 +246,12 @@ class UpstreamTest(unittest.TestCase):
         self.assertIsNone(upstream._reasoning(MOE.name, files))
 
     def test_family_is_identified_by_architecture_not_name(self):
-        # The engine's model-check, with and without the draft.
+        # The engine's check (its model-check command), with and without the
+        # draft, of each family's MLX checkpoint (Inkling 2's release's); a
+        # family that loads from a GGUF alone has none.
         for family in families.FAMILIES:
+            if family in GGUF_ONLY:
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"
@@ -254,8 +261,13 @@ class UpstreamTest(unittest.TestCase):
                     family,
                 )
 
-        # Also of a GGUF: its derived config and header, with another family's draft
-        # refused.
+        # Qwen3.8-Flash-Next, Flint, Inkling 2 and DeepSeek-V4.1-Flash load
+        # from a GGUF too: the config the installer derives from it and its
+        # header name the family, with and without its draft (Flint's flat
+        # config, its release's keys, and a test draft naming one of its
+        # reserved tokens as its mask; Inkling 2's release draft;
+        # DeepSeek-V4.1-Flash, which has none, by its release's config), and
+        # another family's draft is refused.
         def headers(family):
             directory = self.root / family.name / "target"
             directory.mkdir(parents=True, exist_ok=True)
@@ -267,7 +279,12 @@ class UpstreamTest(unittest.TestCase):
         for family in GGUF_CONFIGS:
             configs = CONFIGS / family.name.lower()
             gguf_check = headers(family)
-            for arguments in ({}, {"draft": configs / "draft" / "config.json"}):
+            drafts = (
+                ({},)
+                if family in DRAFTLESS
+                else ({}, {"draft": configs / "draft" / "config.json"})
+            )
+            for arguments in drafts:
                 self.assertIs(
                     upstream.check_model(
                         "gguf",
@@ -277,6 +294,18 @@ class UpstreamTest(unittest.TestCase):
                         **arguments,
                     ),
                     family,
+                )
+        for family in DRAFTLESS:
+            configs = CONFIGS / family.name.lower()
+            with self.assertRaisesRegex(
+                models.ModelError, "decodes without a DFlash2 draft"
+            ):
+                upstream.check_model(
+                    "gguf",
+                    "none",
+                    configs / "config.json",
+                    draft=draft_dir(self.root / "draft", DENSE) / "config.json",
+                    **headers(family),
                 )
         # Inkling 2's GGUF in Unsloth's own layout (the root files of
         # unsloth/Inkling-2-Mini-GGUF) names its family too.
@@ -1590,6 +1619,23 @@ class UpstreamTest(unittest.TestCase):
             "draft/" + upstream.DRAFT_MASK_EMBEDDING,
             assembly.verify(chosen.link)["files"],
         )
+
+    def test_draft_model_none_installs_the_target_alone(self):
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            "someone/my-favourite-model", "a" * 40, lambda p: mlx_target(p, MOE)
+        )
+        chosen = selection(
+            self.root, "someone/my-favourite-model", draft_model=models.NO_DRAFT
+        )
+        self.prepare(chosen)
+        self.prepare(chosen)
+        self.assertNotIn(MOE.draft_repo, [repo for repo, _ in fake.requests])
+        record = assembly.verify(chosen.link)
+        self.assertEqual(
+            record["sources"]["draft"], {"repo": models.NO_DRAFT, "revision": None}
+        )
+        self.assertFalse((chosen.link / "draft").exists())
 
     def test_source_assembly_pairs_the_draft_by_architecture(self):
         fake = FakeHub(self, self.cache)
@@ -3608,6 +3654,25 @@ class UpstreamTest(unittest.TestCase):
                 with self.assertRaises(models.ModelError):
                     assembly.vocabulary(broken)
 
+    def test_an_installation_of_no_dflash_draft_serves_its_targets_vocabulary(self):
+        """A DSpark GGUF draft, or none, has no draft/config.json: the
+        target's config.json (its text_config where it nests one) names the
+        vocabulary."""
+        for config, size in (
+            ('{"vocab_size": 129280}', 129280),
+            ('{"vocab_size": 1, "text_config": {"vocab_size": 248320}}', 248320),
+        ):
+            with self.subTest(config=config):
+                root = self.root / f"draftless-{size}"
+                (root / "draft").mkdir(parents=True)
+                (root / "config.json").write_text(config)
+                self.assertEqual(assembly.vocabulary(root), size)
+        broken = self.root / "draftless-broken"
+        broken.mkdir()
+        (broken / "config.json").write_text("{}")
+        with self.assertRaises(models.ModelError):
+            assembly.vocabulary(broken)
+
     def test_a_recorded_path_that_climbs_out_of_its_snapshot_is_never_freed(self):
         fake = fake_hub(self, self.cache)
         chosen = selection(self.root)
@@ -4360,6 +4425,139 @@ class UpstreamTest(unittest.TestCase):
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(self.root)
         self.assertEqual(set(models.selection_links(self.root / "models")), links)
+
+
+class DSparkDraftTest(unittest.TestCase):
+    """DeepSeek-V4.1-Flash's DSpark drafts: the one dspark*.gguf file of a
+    repository, or a --draft-model GGUF whatever its name, linked as
+    draft/<name>.gguf."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.target = types.SimpleNamespace(
+            family=families.named("DeepSeek-V4.1-Flash")
+        )
+
+    def files(self, *names):
+        paths = {}
+        for name in names:
+            (self.root / name).write_bytes(b"GGUF")
+            paths[name] = self.root / name
+        return paths
+
+    def test_a_repository_installs_its_one_dspark_gguf(self):
+        paths = self.files("dspark-Model-Q8_0.gguf", "Model-Q4_K_M.gguf", "config.json")
+        repo = hub.Repository("unsloth/Model-GGUF", "a" * 40, set(paths), paths)
+        self.assertEqual(
+            upstream.draft_files(repo, self.target),
+            {"draft/dspark-Model-Q8_0.gguf": paths["dspark-Model-Q8_0.gguf"]},
+        )
+
+    def test_a_repository_of_none_or_several_is_refused(self):
+        for names in (("Model-Q4_K_M.gguf",), ("dspark-a.gguf", "DSpark-b.gguf")):
+            paths = self.files(*names)
+            repo = hub.Repository("unsloth/Model-GGUF", "a" * 40, set(paths), paths)
+            with (
+                self.subTest(names=names),
+                self.assertRaisesRegex(
+                    models.ModelError, "does not hold one DSpark GGUF"
+                ),
+            ):
+                upstream.draft_files(repo, self.target)
+
+    def test_a_local_gguf_is_the_draft_whatever_its_name(self):
+        path = self.files("my-draft.gguf")["my-draft.gguf"]
+        repo = hub.Repository.local_draft(path)
+        self.assertEqual(
+            upstream.draft_files(repo, self.target), {"draft/my-draft.gguf": path}
+        )
+
+    def test_a_release_drafts_with_its_own_drafter(self):
+        family = self.target.family
+        for target, draft in (
+            (
+                "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+                "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+            ),
+            (
+                "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+                "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+            ),
+            (
+                "someone/deepseek-v4.1-flash-1214-gguf",
+                "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+            ),
+            ("someone/DeepSeek-V4.1-Flash-GGUF", None),
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    families.release_draft(family, target).draft_repo, draft
+                )
+        qwen = families.named("Qwen4-35B-A3B")
+        self.assertIs(
+            families.release_draft(qwen, "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF"),
+            qwen,
+        )
+
+    def test_a_start_without_draft_model_resolves_its_releases_drafter(self):
+        """Without --draft-model a 1214 target asks for the 1214 drafter; with
+        --draft-model none, and for a target of no known release, it decodes
+        without one, as before."""
+        asked = []
+
+        def resolve(name, *args, **kwargs):
+            asked.append(name)
+            return hub.Repository(name, "a" * 40, frozenset())
+
+        def target(name):
+            return types.SimpleNamespace(
+                name=name, listed=True, unreachable_reason=None, unreachable_kind=None
+            )
+
+        def selection(draft_model=None):
+            return types.SimpleNamespace(
+                draft_model=draft_model, draft_revision=None, revision=None, link=None
+            )
+
+        family = self.target.family
+        with mock.patch.object(hub.Repository, "resolve", side_effect=resolve):
+            draft = upstream._resolve_draft(
+                family,
+                selection(),
+                None,
+                target("AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"),
+            )
+            self.assertEqual(draft.name, "unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
+            self.assertEqual(asked, ["unsloth/DeepSeek-V4.1-Flash-1214-GGUF"])
+            for chosen, name in (
+                (models.NO_DRAFT, "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"),
+                (None, "someone/DeepSeek-V4.1-Flash-GGUF"),
+            ):
+                with self.subTest(draft_model=chosen, target=name):
+                    self.assertIs(
+                        upstream._resolve_draft(
+                            family, selection(chosen), None, target(name)
+                        ),
+                        upstream.NO_DRAFT,
+                    )
+        self.assertEqual(len(asked), 1)
+
+    def test_draft_model_keeps_the_name_of_a_link_to_a_blob(self):
+        # A Hub cache's snapshot links each file to its blob, which has no
+        # .gguf name.
+        blob = self.root / ("b" * 64)
+        blob.write_bytes(b"GGUF")
+        link = self.root / "dspark-Model-Q8_0.gguf"
+        link.symlink_to(blob)
+        with contextlib.chdir(self.root):
+            self.assertEqual(
+                models.parse_draft_model("dspark-Model-Q8_0.gguf"), str(link)
+            )
+        self.assertEqual(
+            hub.Repository.local_draft(link).files, {"dspark-Model-Q8_0.gguf"}
+        )
 
 
 if __name__ == "__main__":

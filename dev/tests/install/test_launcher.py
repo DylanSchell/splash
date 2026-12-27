@@ -650,10 +650,12 @@ class LauncherTests(unittest.TestCase):
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
         # model, those it sets itself, the effort of every request, --num-experts
-        # (which it does not offer yet), and those of images and videos, which it
-        # leaves to `splash create` and ComfyUI. Check the app's table
-        # (LaunchOption.all, docs/package.md) both ways.
-        # A removed flag would fail every start, and a new one would never show.
+        # (which it does not offer yet), those of images and videos, which it
+        # leaves to `splash create` and ComfyUI, the PLE table's file cache, off
+        # until its memory gate is proven, and the routing prior, off until long
+        # sessions prove it, which it leaves to the command line. Check the app's
+        # table (LaunchOption.all, docs/package.md) both ways: a removed flag
+        # would fail every start, and a new one would never show.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -674,6 +676,9 @@ class LauncherTests(unittest.TestCase):
             "--num-experts",
             "--generation",
             "--generation-adapters",
+            "--ple-file-cache",
+            "--route-prior",
+            "--route-protect",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
@@ -1926,7 +1931,7 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(failed.exception.code, 2)
                 self.assertIn(
                     "argument --draft-model: must be a local DFlash2 draft "
-                    "directory or a Hugging Face repository ID",
+                    "directory, a local DSpark GGUF, a Hugging Face repository ID",
                     error.getvalue(),
                 )
                 install.assert_not_called()

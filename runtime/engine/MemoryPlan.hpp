@@ -65,12 +65,17 @@ struct StreamedSetting final {
   bool operator==(const StreamedSetting &) const = default;
 };
 
-// allBytes: loaded whole. minimumBytes: the smallest store that streams it. storeBytes: one that holds all of it.
+// A part of the weights that can stream from the SSD instead of loading: a
+// MoE target's routed experts (model::ExpertStore) or the table its GGUF
+// holds (model::SparseRowStore). allBytes is what it takes loaded whole, zero
+// for a model without it, and minimumBytes the smallest store that streams
+// it; one that only streams (DeepSeek-V4.1's Engram tables) is never off.
 struct StreamedPart final {
   uint64_t allBytes = 0;
   uint64_t minimumBytes = 0;
   StreamedSetting setting;
   uint64_t storeBytes = allBytes;
+  bool streamsOnly = false;
 };
 
 // What a model takes, as its files give it before it loads or as it loaded.

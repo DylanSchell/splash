@@ -1,7 +1,9 @@
 #include "model/GgufImage.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
+#include "metal/abi/ManifoldHyperConnection.h"
 #include "metal/abi/QuantFormat.h"
+#include "model/DeepSeek41.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/QwenHybridSections.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -68,8 +70,23 @@ uint64_t storedRowBytes(const GgufTensor &tensor) {
 }
 
 bool routerType(uint32_t type) { return floatProjectionType(type) || (quantizedType(type) && type != ggml::kF16); }
-bool projectionType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
+// A projection of fewer rows than a plane tile (smallProjection): a float
+// projection's type, or a quantized one.
+bool smallProjectionType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
+// A tensor the float projection runs (floatTensor) or of F32 rows
+// (floatRows): a float projection's type, or any of a format, which decodes
+// to F32.
+[[maybe_unused]] bool floatTensorType(uint32_t type) { return floatProjectionType(type) || quantizedType(type); }
+// A DeepSeek-V4.1 QSA projection (qsaProjection), which the float projection
+// runs in fp32 as stored: a router's types, a float projection's or a
+// quantized one's but F16, whose native rows it decodes. The published
+// quantizations of the family store them as BF16 or Q8_0 (ggml-org's Q2_K,
+// unsloth's UD-Q4_K_XL), and a mixed one a gate as Q5_K (orcarouter's
+// Mix-256G).
+bool qsaProjectionType(uint32_t type) { return routerType(type); }
 
+// Throws unless a [rows, columns] tensor in format is whole plane tiles,
+// naming it, its shape and the unit its format's rows take.
 void requireTiles(uint32_t format, uint64_t rows, uint64_t columns, const std::string &name) {
   if (rows % QUANT_TILE_ROWS || columns % ggufColumnUnit(kQuantFormats[format]))
     throw GgufError("tensor is not tile aligned: " + name + " (" + std::to_string(rows) + " rows of " +
@@ -281,7 +298,7 @@ public:
     const uint32_t heads = geometry_.gdnValueHeads, hidden = geometry_.hiddenSize;
     const auto [betaSource, alphaSource] =
         sources(prefix + "beta_alpha.weight", prefix + "beta.weight", heads, prefix + "alpha.weight", heads);
-    const GgufTensor *beta = find(betaSource.name, projectionType), *alpha = find(alphaSource.name, projectionType);
+    const GgufTensor *beta = find(betaSource.name, smallProjectionType), *alpha = find(alphaSource.name, smallProjectionType);
     if (!beta || !alpha) return;
     const std::array<std::pair<const GgufTensor *, const Source *>, 2> pair{{{beta, &betaSource}, {alpha, &alphaSource}}};
     for (const auto &[t, source] : pair)
@@ -371,9 +388,16 @@ public:
     copiedRows(*tensor, storedRowBytes(*tensor));
   }
 
-  // F32 or BF16 rows as stored, other types decoded to F32; `widened` turns BF16 into F32 too.
+  // A tensor [rows, columns] the float projection runs in fp32 (the QSA
+  // indexer's projections, Inkling 2's message gates and sink projections,
+  // DSpark's Markov head; DeepSeek-V4.1's compressors and indexers are
+  // qsaProjection's): F32 or BF16 rows as a float kernel runs them
+  // (floatKernelRows), or another type's (a GGUF that quantizes them, as
+  // AtomicChat's Q8_0 gates) as the F32 values the GPU decodes them to, as the
+  // format's gather does. widened, a BF16 one's widen to F32 exactly, and an
+  // F32 one stays F32.
   void floatTensor(const std::string &name, uint64_t rows, uint64_t columns, bool widened = false) {
-    const GgufTensor *tensor = find(name, projectionType);
+    const GgufTensor *tensor = find(name, smallProjectionType);
     if (!tensor) return;
     if (widened || !floatProjectionType(tensor->type)) return floatRows(name, rows, columns, true);
     if (tensor->rows() != rows || tensor->columns() != columns)
@@ -381,9 +405,26 @@ public:
     floatKernelRows(*tensor);
   }
 
-  // A projection of fewer rows than a plane tile; a quantized one is padded with zero rows.
+  // A DeepSeek-V4.1 compressor or indexer projection [rows, columns] as
+  // stored, which the float projection runs in fp32: F32 or BF16, or a
+  // quantized type's native rows, of whose decoded values it gives the
+  // outputs bit for bit.
+  void qsaProjection(const std::string &name, uint64_t rows, uint64_t columns) {
+    const GgufTensor *tensor = find(name, qsaProjectionType);
+    if (!tensor) return;
+    if (tensor->rows() != rows || tensor->columns() != columns)
+      throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) +
+                      "] compressor or indexer projection: " + name);
+    copiedRows(*tensor, storedRowBytes(*tensor));
+  }
+
+  // A projection [rows, columns] of fewer rows than a plane tile holds: F32
+  // or BF16 rows as a float kernel runs them (floatKernelRows), which the
+  // float projection runs in fp32 at any rows that are whole 8-column tiles
+  // of its kernels, or a quantized tensor repacked into whole plane tiles,
+  // its rows past `rows` zero.
   void smallProjection(const std::string &name, uint64_t rows, uint64_t columns) {
-    const GgufTensor *tensor = find(name, projectionType);
+    const GgufTensor *tensor = find(name, smallProjectionType);
     if (!tensor) return;
     if (tensor->rows() != rows || tensor->columns() != columns) throw GgufError("unexpected shape for " + name);
     if (floatProjectionType(tensor->type)) return floatKernelRows(*tensor);
@@ -404,7 +445,7 @@ public:
 
   // As F32 rows, after a descriptor for a float tensor that a projection or the MoE block reads.
   void floatRows(const Source &source, uint64_t rows, uint64_t columns, bool withDescriptor) {
-    const GgufTensor *tensor = find(source.name, projectionType);
+    const GgufTensor *tensor = find(source.name, smallProjectionType);
     if (!tensor) return;
     if (!holds(*tensor, source, rows) || tensor->columns() != columns)
       throw GgufError("expected a [" + std::to_string(rows) + ", " + std::to_string(columns) + "] tensor: " +
@@ -427,6 +468,32 @@ public:
   // Value heads of headRows rows from row `from` on, in grouped order.
   RowOrder grouped(uint64_t from, uint32_t headRows) const {
     return {from, headRows, geometry_.gdnKeyHeads, geometry_.gdnValueHeads / geometry_.gdnKeyHeads};
+  }
+
+  // Quantized rows [groups * N, K] repacked as `groups` tensors [N, K] of
+  // their own, group g's rows from row g * N on: DeepSeek-V4.1's grouped
+  // output projection, whose 3-D tensor holds a projection per group.
+  void quantizedGroups(const std::string &name, uint32_t groups, uint64_t rows, uint64_t columns) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    if (!tensor) return;
+    if (tensor->rows() != groups * rows || tensor->columns() != columns)
+      throw GgufError("unexpected shape for " + name);
+    const uint32_t format = imageFormat(tensor->type);
+    const TensorRows all = tensorRows(*tensor, groups * rows, ggufRowBytes(kQuantFormats[format], columns));
+    for (uint32_t group = 0; group < groups; ++group) {
+      Repack repack = image_.planes(format, rows, columns, name);
+      TensorRows source = all;
+      source.first = group * rows;
+      source.rows = rows;
+      repack.sources.push_back(std::move(source));
+      image_.repack(std::move(repack));
+    }
+  }
+
+  // A tensor a GGUF may hold for what the target does not serve, which no
+  // block reads and changes nothing it computes.
+  void notServed(const std::string &name) {
+    if (const GgufTensor *tensor = file_.find(name)) problems_.read(*tensor);
   }
 
   Image finish() { return image_.finish(); }
@@ -529,7 +596,372 @@ private:
   ImageBuilder image_;
 };
 
-// The layers' images, then the head's, the embedding's and a PLE table's.
+std::string prefix(uint32_t layer) { return "blk." + std::to_string(layer) + "."; }
+
+// A layer's GDN or attention mixer, which every family's layers hold. The
+// queries' projection holds every query head's queries and, gated
+// (attentionGate), its gate.
+void mixerImage(Builder &b, const QwenTargetDimensions &g, const std::string &p, bool full) {
+  if (full) {
+    b.projection(p + "attn_q.weight", (g.attentionGate ? 2ull : 1ull) * g.attentionWidth, g.hiddenSize);
+    const uint64_t kvRows = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
+    b.projection(p + "attn_k.weight", kvRows, g.hiddenSize);
+    b.projection(p + "attn_v.weight", kvRows, g.hiddenSize);
+    b.floatNorm(p + "attn_q_norm.weight", g.attentionHeadDimension);
+    b.floatNorm(p + "attn_k_norm.weight", g.attentionHeadDimension);
+    b.projection(p + "attn_output.weight", g.hiddenSize, g.attentionWidth);
+  } else {
+    const uint32_t valueRows = g.gdnValueHeads * g.gdnHeadDimension;
+    const uint32_t keyRows = g.convolutionDimension - valueRows; // q and k
+    // Each pair as two tensors, or as llama.cpp's fused one (ATTN_QKV_GATE,
+    // SSM_BETA_ALPHA_CAT: the first's rows, then the second's).
+    const auto [qkv, gate] =
+        b.sources(p + "attn_qkv_gate.weight", p + "attn_qkv.weight", g.convolutionDimension, p + "attn_gate.weight",
+                  valueRows);
+    b.projection(qkv, g.convolutionDimension, g.hiddenSize, b.grouped(keyRows, g.gdnHeadDimension));
+    b.projection(gate, valueRows, g.hiddenSize, b.grouped(0, g.gdnHeadDimension));
+    b.alphaBeta(p + "ssm");
+    b.convolution(p + "ssm_conv1d.weight", keyRows);
+    b.headVector(p + "ssm_a", Conversion::None);
+    b.headVector(p + "ssm_dt.bias", Conversion::NarrowToBfloat16);
+    b.floatNorm(p + "ssm_norm.weight", g.gdnHeadDimension);
+    b.projection(p + "ssm_out.weight", g.hiddenSize, valueRows);
+  }
+}
+
+// Layer `index`'s dense FFN or sparse MoE, which every family's layers hold:
+// a MoE layer's router, its routed experts and shared expert of its slices
+// (QwenTargetDimensions::sharedExpertSlices), where its blocks have one the
+// shared expert's scalar gate, and a biased selection's bias
+// (expertSelectionBias: DeepSeek-V4.1's exp_probs_b, F32), in the order
+// QwenTargetLoader reads them; a dense layer's SwiGLU.
+void ffnImage(Builder &b, const QwenTargetDimensions &g, const std::string &p, uint32_t index) {
+  if (g.isMoeLayer(index)) {
+    const uint64_t routed = g.experts, width = g.expertIntermediateSize;
+    b.router(p + "ffn_gate_inp.weight", routed, g.hiddenSize);
+    b.routedExperts(p, routed, width, g.hiddenSize);
+    b.sharedExpert(p, g.sharedExpertSlices, width, g.hiddenSize);
+    if (g.sharedExpertGate) b.floatRows(p + "ffn_gate_inp_shexp.weight", 1, g.hiddenSize, true);
+    if (g.expertSelectionBias) b.floatNorm(p + "exp_probs_b.bias", routed);
+  } else {
+    b.projection(p + "ffn_gate.weight", g.intermediateSize, g.hiddenSize);
+    b.projection(p + "ffn_up.weight", g.intermediateSize, g.hiddenSize);
+    b.projection(p + "ffn_down.weight", g.hiddenSize, g.intermediateSize);
+  }
+}
+
+// One hyper-connection mix (model/Qwen4Exp.hpp Qwen4HyperWeights): its norm,
+// down and up projections, of any format (some GGUFs keep them BF16, which
+// load as every 16-bit projection does, float16Planes), and, when it injects,
+// its injection weights.
+void hyperImage(Builder &b, const QwenTargetDimensions &g, const std::string &stem, bool inject) {
+  const uint64_t streams = g.streamWidth();
+  // The down projection and injection weights as two tensors, or as
+  // llama.cpp's fused one (HC_ATTN_DOWN_INJECT, HC_FFN_DOWN_INJECT: down's
+  // rows, then the injection's).
+  const auto [down, injection] = b.sources(stem + "_down_inject.weight", stem + "_down.weight", g.hyperRank,
+                                           stem + "_inject.weight", g.hyperConnections);
+  b.floatNorm(stem + "_norm.weight", streams);
+  b.projection(down, g.hyperRank, streams);
+  b.projection(stem + "_up.weight", streams, g.hyperRank);
+  if (inject) b.floatRows(injection, g.hyperConnections, streams, false);
+}
+
+// What a family's GGUFs hold beside the mixers and FFNs every family's layers
+// hold, which requireMetadata and planImages take once from a GGUF's
+// architecture (withFamily): the metadata keys and arrays they add, each
+// layer's sections around its mixer and FFN, the head's before the logits,
+// and the images of the tables they add after the embedding's.
+//
+// The Qwen3.5 hybrid's GGUFs (qwen35, qwen35moe): a norm before each layer's
+// mixer and FFN and before the logits.
+struct HybridGguf final {
+  static constexpr std::array<std::string_view, 2> architectures{"qwen35", "qwen35moe"};
+  static void metadata(MetadataCheck &, const QwenTargetDimensions &) {}
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    mixerImage(b, g, p, g.isFullAttentionLayer(index));
+    b.floatNorm(p + "post_attention_norm.weight", g.hiddenSize);
+    ffnImage(b, g, p, index);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
+                     std::vector<Image> &) {}
+};
+
+// The Qwen4 architecture's GGUFs (qwen4exp): hyper-connection mixes in place of
+// the hybrid's norms, a QSA indexer after each full-attention mixer, and the
+// PLE n-gram embedding: its projections, norms and convolution after its
+// layer's FFN, and its table in an image of its own.
+struct Qwen4ExpGguf final {
+  static constexpr std::string_view architecture = "qwen4exp";
+
+  // Its arrays: each layer's QSA compress ratio and the PLE layer.
+  static void metadata(MetadataCheck &check,
+                       const QwenTargetDimensions &g) {
+    check.expect("hyper_connection.count", g.hyperConnections);
+    check.expect("hyper_connection.low_rank", g.hyperRank);
+    check.expect("attention.indexer.head_count", g.indexerHeads);
+    check.expect("attention.indexer.key_length", g.indexerHeadDimension);
+    check.expect("attention.indexer.top_k", g.indexerTokens());
+    check.expect("ple.ngram_size", g.pleNgram);
+    check.expect("ple.heads_per_ngram", g.pleHeadsPerNgram);
+    check.expect("ple.conv_kernel", g.pleConvolutionTaps);
+    check.expect("embedding_length_per_layer_input", g.pleHeadDimension);
+    check.expectArray("attention.compress_ratios", [&](std::span<const double> ratios) {
+      bool matches = ratios.size() >= g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = ratios[layer] == (g.isFullAttentionLayer(layer) ? g.indexerBlockTokens : 0);
+      return matches;
+    });
+    check.expectArray("ple.layers",
+                [&](std::span<const double> layers) { return layers.size() == 1 && layers[0] == g.pleLayer; });
+  }
+
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    const bool full = g.isFullAttentionLayer(index);
+    hyperImage(b, g, p + "hc_attn", true);
+    mixerImage(b, g, p, full);
+    if (full) {
+      b.floatTensor(p + "indexer.q_proj.weight", uint64_t{g.indexerHeads} * g.indexerHeadDimension, g.hiddenSize);
+      b.floatTensor(p + "indexer.k_proj.weight", g.indexerHeadDimension, g.hiddenSize);
+      b.floatNorm(p + "indexer.q_norm.weight", g.indexerHeadDimension);
+      b.floatNorm(p + "indexer.k_norm.weight", g.indexerHeadDimension);
+    }
+    hyperImage(b, g, p + "hc_ffn", true);
+    ffnImage(b, g, p, index);
+    if (index != g.pleLayer) return;
+    const uint64_t streams = g.streamWidth();
+    b.projection(p + "ple_key.weight", streams, g.pleWidth());
+    b.projection(p + "ple_value.weight", g.hiddenSize, g.pleWidth());
+    b.floatNorm(p + "ple_norm_key.weight", streams);
+    b.floatNorm(p + "ple_norm_query.weight", streams);
+    b.floatNorm(p + "ple_norm_conv.weight", streams);
+    b.floatNorm(p + "ple_conv1d.weight", streams * g.pleConvolutionTaps);
+  }
+
+  static void head(Builder &b, const QwenTargetDimensions &g) { hyperImage(b, g, "output_hc", false); }
+
+  // The PLE table's rows as stored in an image of their own (ple.bin), whose
+  // rows stream from the file instead with streamTable once every tensor
+  // the plan reads was found (planImages names those it misses first).
+  static void tables(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions options, Problems &problems,
+                     std::vector<Image> &images) {
+    const std::string table = "per_layer_token_embd.weight";
+    Builder b(file, g, problems, "ple.bin", g.pleLayer, kTableImageType, options);
+    b.storedTable(table, g.pleHeadDimension);
+    Image image = b.finish();
+    if (options.streamTable && problems.empty()) image.streamedRows = tableRows(file, table, g.pleHeadDimension);
+    images.push_back(std::move(image));
+  }
+};
+
+// Flint's GGUFs (flint): every layer attends, those sliding_window_pattern
+// names over a sliding window and those rope_pattern names with RoPE, each
+// with its learned sinks after its mixer (attn_sinks, an F32 per query head,
+// as llama.cpp writes them); a norm before each layer's mixer and FFN
+// (ffn_norm) and before the logits; and the FFN of the
+// leading_dense_block_count first layers dense, of the others a MoE with a
+// sigmoid router and an ungated shared expert of expert_shared_count routed
+// experts' width. It has no GDN, and its scalars hold no rope.dimension_count:
+// its RoPE rotates whole heads.
+struct FlintGguf final {
+  static constexpr std::string_view architecture = "flint";
+  // llama.cpp's expert_gating_func of each router
+  // (LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID).
+  static constexpr uint64_t kSoftmaxGating = 1, kSigmoidGating = 2;
+
+  // Its routing weights are the selected experts' normalized scores, which
+  // nothing scales (expert_weights_scale 1). Its arrays: each layer's
+  // sliding window and RoPE.
+  static void metadata(MetadataCheck &check,
+                       const QwenTargetDimensions &g) {
+    check.expect("attention.sliding_window", g.slidingWindow);
+    check.expect("leading_dense_block_count", g.leadingDenseLayers);
+    check.expect("feed_forward_length", g.intermediateSize);
+    check.expect("expert_shared_count", g.sharedExpertSlices);
+    check.expect("expert_gating_func", g.moeRouter == ops::MoeRouter::SigmoidNormalized ? kSigmoidGating : kSoftmaxGating);
+    check.expect("expert_weights_norm", 1);
+    check.expectFloat("expert_weights_scale", 1.0);
+    // Every layer attends: a layer's bit is its attention layer's.
+    const auto pattern = [&g](uint64_t mask) {
+      return [&g, mask](std::span<const double> values) {
+        bool matches = values.size() == g.layers;
+        for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+          matches = values[layer] == double(layer < 64 && (mask >> layer & 1));
+        return matches;
+      };
+    };
+    check.expectArray("attention.sliding_window_pattern", pattern(g.slidingLayers));
+    check.expectArray("attention.rope_pattern", pattern(~g.unrotatedLayers));
+  }
+
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const std::string p = prefix(index);
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    mixerImage(b, g, p, true);
+    b.floatValues(p + "attn_sinks.weight", g.attentionQueryHeads);
+    b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
+    ffnImage(b, g, p, index);
+  }
+  static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
+  static void tables(const GgufFile &, const QwenTargetDimensions &, PlanOptions, Problems &,
+                     std::vector<Image> &) {}
+};
+
+// A DeepSeek-V4.1 sublayer's manifold hyper-connection mix
+// (DeepSeek41MixWeights): its projection's F32 rows, then its scale and base.
+void mixImage(Builder &b, const std::string &stem, uint64_t streams) {
+  b.floatRows(stem + "_fn.weight", MHC_MIXES, streams, false);
+  b.floatNorm(stem + "_scale.weight", 3);
+  b.floatNorm(stem + "_base.weight", MHC_MIXES);
+}
+
+// DeepSeek-V4.1's GGUFs (deepseek41, model/DeepSeek41.hpp), each layer in its
+// weights' order (DeepSeek41LayerWeights): an
+// Engram layer's projection and gate weights; the attention's mix (hc_attn),
+// norm, query latent and its norm, queries, latent and its norm and sinks; a
+// compressor layer's compressor and indexer key, an indexer layer's queries
+// and head weights; the output's groups, each a projection of its own, and
+// their projection; the FFN's mix (hc_ffn) and norm, its MoE, and its
+// router's selection bias (the image router's, exp_probs_b_vl, is not read).
+// The head holds the output norm before the logits. The Engram hash lies in
+// the metadata (engram.token_map and the ple.* arrays) and the Engram's
+// tables in a part of the split (per_layer_token_embd), which stream
+// (DeepSeek41.cpp). Its norms take its own epsilon and its RoPE YaRN's
+// scaling, which requireMetadata leaves to it.
+struct DeepSeek41Gguf final {
+  static constexpr std::string_view architecture = "deepseek41";
+  // The expert_gating_func of its sqrt(softplus) router, as its GGUFs state it.
+  static constexpr uint64_t kSqrtSoftplusGating = 4;
+
+  // Its arrays: each layer's compress ratio (the array also holds its draft
+  // layers'), the layers of each role, and one SwiGLU clamp for every expert.
+  static void metadata(MetadataCheck &check,
+                       const QwenTargetDimensions &g) {
+    const DeepSeek41Dimensions &d = g.deepseek;
+    check.expectArray("attention.compress_ratios", [&](std::span<const double> ratios) {
+      bool matches = ratios.size() >= g.layers;
+      for (uint32_t layer = 0; matches && layer < g.layers; ++layer)
+        matches = ratios[layer] == (!d.has(d.compressedLayers, layer) ? 0.0 : d.has(d.pairedLayers, layer) ? 2.0 : 1.0);
+      return matches;
+    });
+    const auto layersOf = [&](uint64_t bits) {
+      return [&g, bits](std::span<const double> ids) {
+        uint64_t found = 0;
+        for (const double id : ids) {
+          if (id < 0 || id >= g.layers || id != std::floor(id)) return false;
+          found |= uint64_t{1} << static_cast<uint32_t>(id);
+        }
+        return ids.size() == static_cast<size_t>(std::popcount(bits)) && found == bits;
+      };
+    };
+    check.expectArray("attention.kv_source_layers", layersOf(d.compressorLayers));
+    check.expectArray("attention.indexer.source_layers", layersOf(d.indexerLayers));
+    check.expectArray("ple.layers", layersOf(d.engramLayers));
+    const auto clamped = [&](std::span<const double> clamps) {
+      bool same = clamps.size() >= g.layers;
+      for (uint32_t layer = 0; same && layer < g.layers; ++layer) same = clamps[layer] == double(d.swigluLimit);
+      return same;
+    };
+    check.expectArray("swiglu_clamp_exp", clamped);
+    check.expectArray("swiglu_clamp_shexp", clamped);
+    check.expect("attention.q_lora_rank", d.queryRank);
+    check.expect("attention.output_lora_rank", d.outputRank);
+    check.expect("attention.output_group_count", d.outputGroups);
+    check.expect("attention.sliding_window", g.slidingWindow);
+    check.expect("attention.indexer.head_count", d.indexerHeads);
+    check.expect("attention.indexer.key_length", d.indexerHeadDimension);
+    check.expect("attention.indexer.top_k", d.indexerTopGroups);
+    check.expect("attention.indexer.candidate_source_layer", d.candidateLayer);
+    check.expect("attention.indexer.candidate_block_size", d.candidateBlockGroups);
+    check.expect("attention.indexer.candidate_top_k_blocks", d.candidateTopBlocks);
+    check.expect("hyper_connection.count", MHC_STREAMS);
+    check.expect("hyper_connection.sinkhorn_iterations", d.sinkhornIterations);
+    check.expect("expert_shared_count", g.sharedExpertSlices);
+    check.expect("expert_gating_func", kSqrtSoftplusGating);
+    check.expect("expert_weights_norm", 1);
+    // No layer routes by token hashes, which its MoE would not apply.
+    check.expect("hash_layer_count", 0);
+    check.expect("ple.heads_per_ngram", d.engramHeads);
+    check.expect("embedding_length_per_layer_input", d.engramHeadDimension);
+    check.expect("ple.ngram_size", d.engramNgram);
+    check.expect("engram.pad_token_id", d.engramPadToken);
+    check.expect("rope.scaling.original_context_length", d.yarnOriginalContextTokens);
+    check.expectFloat("attention.layer_norm_rms_epsilon", d.normEpsilon);
+    check.expectFloat("hyper_connection.epsilon", d.hcEpsilon);
+    check.expectFloat("expert_weights_scale", d.routeScale);
+    check.expectFloat("attention.compress_rope_freq_base", d.compressRopeTheta);
+    check.expectFloat("rope.scaling.factor", d.yarnFactor);
+    check.expectFloat("rope.scaling.yarn_beta_fast", d.yarnBetaFast);
+    check.expectFloat("rope.scaling.yarn_beta_slow", d.yarnBetaSlow);
+  }
+
+  static void layer(Builder &b, const QwenTargetDimensions &g, uint32_t index) {
+    const DeepSeek41Dimensions &d = g.deepseek;
+    const std::string p = prefix(index);
+    const uint64_t latent = g.attentionHeadDimension, streams = uint64_t{MHC_STREAMS} * g.hiddenSize;
+    if (d.has(d.engramLayers, index)) {
+      b.projection(p + "engram_kv.weight", uint64_t{MHC_STREAMS + 1} * g.hiddenSize, d.engramWidth());
+      b.floatRows(p + "engram_gate.weight", MHC_STREAMS, g.hiddenSize, false);
+    }
+    mixImage(b, p + "hc_attn", streams);
+    b.floatNorm(p + "attn_norm.weight", g.hiddenSize);
+    b.projection(p + "attn_q_a.weight", d.queryRank, g.hiddenSize);
+    b.floatNorm(p + "attn_q_a_norm.weight", d.queryRank);
+    b.projection(p + "attn_q_b.weight", g.attentionWidth, d.queryRank);
+    b.projection(p + "attn_kv.weight", latent, g.hiddenSize);
+    b.floatNorm(p + "attn_kv_a_norm.weight", latent);
+    b.floatNorm(p + "attn_sinks.weight", g.attentionQueryHeads);
+    if (d.has(d.compressorLayers, index)) {
+      b.qsaProjection(p + "attn_compressor_kv.weight", latent, g.hiddenSize);
+      if (d.has(d.pairedLayers, index)) b.qsaProjection(p + "attn_compressor_gate.weight", latent, g.hiddenSize);
+      b.floatNorm(p + "attn_compressor_norm.weight", latent);
+      b.qsaProjection(p + "indexer.attn_k.weight", d.indexerHeadDimension, latent);
+      b.floatNorm(p + "indexer.k_norm.weight", d.indexerHeadDimension);
+    }
+    if (d.has(d.indexerLayers, index)) {
+      b.qsaProjection(p + "indexer.attn_q_b.weight", uint64_t{d.indexerHeads} * d.indexerHeadDimension, d.queryRank);
+      b.qsaProjection(p + "indexer.proj.weight", d.indexerHeads, g.hiddenSize);
+    }
+    b.quantizedGroups(p + "attn_output_a.weight", d.outputGroups, d.outputRank, d.groupWidth(g.attentionWidth));
+    b.projection(p + "attn_output_b.weight", g.hiddenSize, uint64_t{d.outputGroups} * d.outputRank);
+    mixImage(b, p + "hc_ffn", streams);
+    b.floatNorm(p + "ffn_norm.weight", g.hiddenSize);
+    ffnImage(b, g, p, index);
+    b.notServed(p + "exp_probs_b_vl.bias");
+  }
+
+  static void head(Builder &b, const QwenTargetDimensions &g) { b.floatNorm("output_norm.weight", g.hiddenSize); }
+
+  // Its Engram tables, in no image, as they stream from the split's part that
+  // holds them (deepSeek41EngramTables), checked as a family's table is.
+  static void tables(const GgufFile &file, const QwenTargetDimensions &g, PlanOptions options, Problems &problems,
+                     std::vector<Image> &) {
+    Builder b(file, g, problems, "engram.bin", g.layers, kTableImageType, options);
+    b.storedTable("per_layer_token_embd.weight", g.deepseek.engramHeadDimension);
+  }
+};
+
+// Calls `use` with what the GGUFs of `architecture` hold: the Qwen4
+// architecture's (Qwen4ExpGguf), Flint's (FlintGguf), DeepSeek-V4.1's
+// (DeepSeek41Gguf) or the Qwen3.5 hybrid's (HybridGguf). Another architecture
+// is refused, so a layout without a family here fails by name rather than
+// planning as the hybrid.
+template <class Use> decltype(auto) withFamily(std::string_view architecture, Use &&use) {
+  if (architecture == Qwen4ExpGguf::architecture) return use(Qwen4ExpGguf{});
+  if (architecture == FlintGguf::architecture) return use(FlintGguf{});
+  if (architecture == DeepSeek41Gguf::architecture) return use(DeepSeek41Gguf{});
+  if (std::ranges::find(HybridGguf::architectures, architecture) == HybridGguf::architectures.end())
+    throw GgufError("no GGUF family plans architecture " + std::string(architecture));
+  return use(HybridGguf{});
+}
+
+// The images of a target of `layerImages` layer images, each of which
+// `layer` plans, then the head's, which `head` begins before the head, and the
+// embedding's, then those `tables` adds (planImages, planTargetImages).
 template <class Layer, class Head>
 std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions &g, uint32_t layerImages,
                                 PlanOptions options, const Layer &layer, const Head &head) {
@@ -978,9 +1410,15 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
       metadata.unsignedValue(arch + ".rope.dimension_count"))
     check.expect("rope.dimension_count", 2ull * geometry.rotaryPairs);
   check.expectFloat("rope.freq_base", geometry.rotaryTheta);
-  check.expectFloat("attention.layer_norm_rms_epsilon", geometry.rmsEpsilon);
-  if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type"); scaling && *scaling != "none")
-    check.mismatch("rope.scaling.type " + *scaling + " (expected none)");
+  // DeepSeek-V4.1's norms take its own epsilon and its RoPE YaRN's scaling
+  // (DeepSeek41Gguf::metadata); the other families' kernels compile Splash's
+  // epsilon and read no scaling.
+  const bool deepseek = geometry.deepseek.present();
+  if (!deepseek) check.expectFloat("attention.layer_norm_rms_epsilon", geometry.rmsEpsilon);
+  const std::string scaled = deepseek ? "yarn" : "none";
+  if (const auto scaling = metadata.stringValue(arch + ".rope.scaling.type");
+      scaling ? *scaling != scaled : deepseek)
+    check.mismatch("rope.scaling.type " + scaling.value_or("missing") + " (expected " + scaled + ")");
   if (geometry.gdnLayerCount()) {
     check.expect("full_attention_interval", geometry.fullAttentionPeriod);
     check.expect("ssm.conv_kernel", kGdnConvolutionTaps);
@@ -991,6 +1429,7 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
   }
   if (arch == "qwen4exp") requireQwen4Metadata(check, geometry);
   else if (arch == "flint") requireFlintMetadata(check, geometry);
+  else if (arch == "deepseek41") DeepSeek41Gguf::metadata(check, geometry);
   else if (arch != "qwen35" && arch != "qwen35moe") throw GgufError("no GGUF family plans architecture " + arch);
   if (geometry.ffnKind == QwenFfnKind::SparseMoe) {
     check.expect("expert_count", geometry.experts);
@@ -998,8 +1437,11 @@ void requireMetadata(const GgufFile &file, std::string_view architecture, const 
     // weights still hold every expert the file holds.
     if (!options.ignoreExpertUsedCount) check.expect("expert_used_count", geometry.expertsPerToken);
     check.expect("expert_feed_forward_length", geometry.expertIntermediateSize);
-    check.expect("expert_shared_feed_forward_length",
-                 uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
+    // DeepSeek-V4.1's GGUFs state their shared experts as a count of routed
+    // widths (expert_shared_count, DeepSeek41Gguf::metadata).
+    if (!deepseek)
+      check.expect("expert_shared_feed_forward_length",
+             uint64_t{geometry.sharedExpertSlices} * geometry.expertIntermediateSize);
   } else {
     check.expect("feed_forward_length", geometry.intermediateSize);
   }
@@ -1058,6 +1500,81 @@ std::vector<Image> planImages(const GgufFile &file, std::string_view architectur
   return images;
 }
 
+std::vector<Image> planDSparkImages(const GgufFile &file, const QwenTargetDimensions &g, uint32_t mainLayers,
+                                    uint32_t markovRank) {
+  const GgufMetadata &metadata = file.metadata();
+  const std::string arch = "dflash";
+  if (metadata.architecture() != arch)
+    throw GgufError("GGUF architecture is " + metadata.architecture() + ", but a DSpark draft's is " + arch);
+  const DeepSeek41Dimensions &d = g.deepseek;
+  std::string mismatched;
+  const auto mismatch = [&](std::string_view key) { mismatched += (mismatched.empty() ? "" : ", ") + std::string(key); };
+  const auto expect = [&](const char *key, uint64_t value) {
+    if (metadata.unsignedValue(arch + "." + key) != value) mismatch(key);
+  };
+  const auto expectFloat = [&](const char *key, double value) {
+    const std::optional<double> found = metadata.floatValue(arch + "." + key);
+    if (!found || std::abs(*found - value) > value * 1e-6) mismatch(key);
+  };
+  expect("block_count", g.layers);
+  expect("embedding_length", g.hiddenSize);
+  expect("attention.head_count", g.attentionWidth / g.attentionHeadDimension);
+  expect("attention.head_count_kv", g.attentionKvHeads);
+  expect("attention.key_length", g.attentionHeadDimension);
+  expect("attention.value_length", g.attentionHeadDimension);
+  expect("rope.dimension_count", 2ull * g.rotaryPairs);
+  expect("attention.q_lora_rank", d.queryRank);
+  expect("attention.output_lora_rank", d.outputRank);
+  expect("attention.output_group_count", d.outputGroups);
+  expect("attention.sliding_window", g.slidingWindow);
+  expect("hyper_connection.count", MHC_STREAMS);
+  expect("hyper_connection.sinkhorn_iterations", d.sinkhornIterations);
+  expect("expert_count", g.experts);
+  expect("expert_used_count", g.expertsPerToken);
+  expect("expert_feed_forward_length", g.expertIntermediateSize);
+  expect("expert_shared_count", g.sharedExpertSlices);
+  expect("expert_gating_func", DeepSeek41Gguf::kSqrtSoftplusGating);
+  expect("expert_weights_norm", 1);
+  expectFloat("rope.freq_base", g.rotaryTheta);
+  expectFloat("attention.layer_norm_rms_epsilon", d.normEpsilon);
+  expectFloat("hyper_connection.epsilon", d.hcEpsilon);
+  expectFloat("expert_weights_scale", d.routeScale);
+  // Every layer attends its window alone, and clamps every SwiGLU.
+  const auto every = [&](const char *key, double value) {
+    const auto values = file.numericArray(arch + "." + key);
+    bool same = values && values->size() == g.layers;
+    for (uint32_t layer = 0; same && layer < g.layers; ++layer) same = (*values)[layer] == value;
+    if (!same) mismatch(key);
+  };
+  every("attention.compress_ratios", 0.0);
+  every("swiglu_clamp_exp", d.swigluLimit);
+  every("swiglu_clamp_shexp", d.swigluLimit);
+  if (!mismatched.empty()) throw GgufError("DSpark GGUF metadata does not match its target: " + mismatched);
+
+  Problems problems;
+  std::vector<Image> images;
+  for (uint32_t index = 0; index < g.layers; ++index) {
+    Builder layer(file, g, problems, "dspark-layer-" + std::to_string(index) + ".bin", index, 1);
+    DeepSeek41Gguf::layer(layer, g, index);
+    images.push_back(layer.finish());
+  }
+  Builder head(file, g, problems, "dspark-head.bin", g.layers, 2);
+  head.floatNorm("enc.output_norm.weight", g.hiddenSize);
+  head.projection({"fc.weight"}, g.hiddenSize, uint64_t{mainLayers} * g.hiddenSize);
+  head.floatNorm("output_norm.weight", g.hiddenSize);
+  head.floatTensor("markov_w2.weight", g.vocabularySize, markovRank);
+  head.floatNorm("conf_proj.weight", uint64_t{g.hiddenSize} + markovRank);
+  images.push_back(head.finish());
+  Builder markov(file, g, problems, "dspark-markov.bin", g.vocabularySize, markovRank);
+  if (const GgufTensor *rows = file.find("markov_w1.weight"); rows && rows->rows() != g.vocabularySize)
+    throw GgufError("unexpected shape for markov_w1.weight");
+  markov.storedTable("markov_w1.weight", markovRank);
+  images.push_back(markov.finish());
+  problems.addUnread(file, g.layers, 0);
+  if (!problems.empty()) throw GgufError("DSpark GGUF tensors this build cannot load: " + problems.text());
+  return images;
+}
+
 std::vector<Image> planTargetImages(const GgufFile &file, const QwenTargetDimensions &geometry, uint32_t layerImages,
                                     PlanOptions options, const std::function<std::vector<Section>(uint32_t)> &layer,
                                     const std::vector<Section> &head) {
@@ -1093,3 +1610,40 @@ StreamedRows tableRows(const GgufFile &file, const std::string &name, uint64_t c
 }
 
 } // namespace splash::model::gguf
+
+namespace splash::model {
+
+// Its GGUFs' images: one per layer, then the head's and the embedding's; the
+// Engram table streams from a split part of its own (deepSeek41EngramTables).
+GgufTargetPlan ggufTargetPlan(const DeepSeek41Layout &layout) {
+  return {.layerImages = layout.layers,
+          .firstMoeLayer = layout.leadingDenseLayers,
+          .images = [layout](const GgufFile &file, gguf::PlanOptions options) {
+            gguf::requireMetadata(file, gguf::DeepSeek41Gguf::architecture, layout, options);
+            gguf::Problems problems;
+            std::vector<gguf::Image> images;
+            for (uint32_t index = 0; index < layout.layers; ++index) {
+              gguf::Builder image(file, layout, problems, "layer-" + std::to_string(index) + ".bin", index,
+                                  layout.isFullAttentionLayer(index) ? 1u : 0u, options);
+              gguf::DeepSeek41Gguf::layer(image, layout, index);
+              images.push_back(image.finish());
+            }
+            gguf::Builder headImage(file, layout, problems, "head.bin", layout.layers, 2, options);
+            gguf::DeepSeek41Gguf::head(headImage, layout);
+            headImage.projection({"output.weight"}, layout.vocabularySize, layout.hiddenSize);
+            images.push_back(headImage.finish());
+            gguf::Builder embedding(file, layout, problems, "embedding.bin", layout.vocabularySize, layout.hiddenSize,
+                                    options);
+            embedding.embeddingRows("token_embd.weight");
+            images.push_back(embedding.finish());
+            gguf::DeepSeek41Gguf::tables(file, layout, options, problems, images);
+            const GgufMetadata &metadata = file.metadata();
+            problems.addUnread(file, layout.layers,
+                               metadata.unsignedValue(metadata.architecture() + ".nextn_predict_layers").value_or(0));
+            if (!problems.empty()) throw GgufError(problems.refusal());
+            if (file.rotation()) gguf::requireRotation(file, layout, images);
+            return images;
+          }};
+}
+
+} // namespace splash::model

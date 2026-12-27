@@ -308,7 +308,24 @@ private:
 [[nodiscard]] std::vector<Image> planImages(const GgufFile &file, std::string_view architecture,
                                             const QwenTargetDimensions &geometry, PlanOptions options = {});
 
-// Collects every mismatch of a GGUF's metadata, which finish() throws; another architecture throws at once.
+// The images of a DSpark draft's GGUF (architecture dflash, model/DSpark.hpp):
+// each of its layers' (DeepSeek-V4.1's of window attention alone, `layers`
+// its geometry, DeepSeek41Gguf::layer), then its head's: the norm of the
+// target's rows (enc.output_norm) and their projection from `mainLayers`
+// target layers' (fc), its output norm, its Markov head's projection of rank
+// `markovRank` (markov_w2, run in fp32) and its confidence head's weights
+// (conf_proj); then its Markov head's embedding rows (markov_w1) in the
+// embedding's place, as it borrows the target's token embedding and head.
+// Checks the metadata as planImages does a target's; throws GgufError naming
+// every mismatch.
+[[nodiscard]] std::vector<Image> planDSparkImages(const GgufFile &file, const QwenTargetDimensions &layers,
+                                                  uint32_t mainLayers, uint32_t markovRank);
+
+// A GGUF's metadata held to a target's values key by key under its
+// architecture's prefix, as planImages holds it: each mismatch, of a whole
+// number, of a float up to its F32 rounding, or of an array `matches` refuses,
+// is named, and finish() throws GgufError naming them all. Throws at once for
+// a GGUF of another architecture.
 class MetadataCheck final {
 public:
   MetadataCheck(const GgufFile &file, std::string_view architecture);

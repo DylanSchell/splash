@@ -802,6 +802,7 @@ class Frontend:
             body.get("parallel_tool_calls", True),
             responses_tools,
             declarations=[*leading, *(message["tools"] for message in later)],
+            syntax=self.chat_format.call_syntax,
         )
         # A call that opens like one of the format's own frames would never be read as a call.
         for name in sorted(tool_policy.names if tool_policy is not None else ()):
@@ -838,7 +839,8 @@ class Frontend:
         )
         # Render PDFs only after every check: a render can hold the only PDF worker for a long time.
         messages = template_messages(
-            render_files(messages, deadline=deadline, without_slot=without_slot)
+            render_files(messages, deadline=deadline, without_slot=without_slot),
+            syntax=self.chat_format.call_syntax,
         )
         return Prompt(
             messages=messages,
@@ -1270,15 +1272,17 @@ class Frontend:
         )
 
     def _call_openings(self, policy, thinking):
-        """For each strict tool, the tokens that begin its call, and the error if the parser refuses its parameters."""
+        """The tokens that begin each strict tool's call as a turn's first,
+        after the close of the reasoning the generation prompt opened. Its
+        parameter names may come next, so a tool with more of them than the
+        parser admits fails there."""
         chat_format = self.chat_format
         reasoning = [chat_format.think_end_id] if thinking else []
         return [
             (
                 reasoning
                 + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
+                    chat_format.call_syntax.opening(name),
                 ),
                 f"tool {name} has too many parameters to constrain",
             )

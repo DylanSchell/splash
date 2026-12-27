@@ -63,7 +63,7 @@ inline void moe_matrix_down_tiles(Input input, device const MoeTileDescriptor *t
   const MoeTileDescriptor tile = tiles[t];
   const MoeGgufSegment s =
       moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
-                               slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
+                               p.routed_slot_bytes, slots, chunks, p.floor_slots, p.chunk_slots, 2, sw0, sw1, smeta);
   const float scale = moe_expert_scale(expert_scales, tile.expert, p.experts, 2);
   const uint K = p.input_size, N = p.output_size;
   const Input rows = input + ulong(tile.first_row) * K;
@@ -365,6 +365,19 @@ template [[host_name("moe_expert_gguf_m8_gate_up_mixed_s0_softcap4_25")]] kernel
     moe_expert_gguf_gate_up<8, 2, 0, SoftcappedSwiglu<4, 25>>;
 template [[host_name("moe_expert_gguf_m32_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_gate_up<32, 2, 0, SoftcappedSwiglu<4, 25>>;
+// A compiled routing's clamped activation (ops::kCompiledMoeRoutings): DeepSeek-V4.1's, with one shared slice.
+template [[host_name("moe_expert_gguf_m8_gate_up_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 1, 1, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_m8_gate_up_mixed_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<8, 2, 1, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_m16_gate_up_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<16, 1, 1, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_m16_gate_up_mixed_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<16, 2, 1, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_m32_gate_up_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 1, 1, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_m32_gate_up_mixed_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_gate_up<32, 2, 1, ClampedSwiglu<10>>;
 
 // As moe_gguf_gate_up_tile, with the gate's sums in `gate`.
 template <ushort Tables, uint Shared, class Activation, class Output>
@@ -436,6 +449,10 @@ template [[host_name("moe_expert_gguf_matrix_gate_up_s0_softcap4_25")]] kernel M
     moe_expert_gguf_matrix_gate_up<1, 0, SoftcappedSwiglu<4, 25>>;
 template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_s0_softcap4_25")]] kernel MoeExpertGgufGateUpKernel
     moe_expert_gguf_matrix_gate_up<2, 0, SoftcappedSwiglu<4, 25>>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_matrix_gate_up<1, 1, ClampedSwiglu<10>>;
+template [[host_name("moe_expert_gguf_matrix_gate_up_mixed_clamp10")]] kernel MoeExpertGgufGateUpKernel
+    moe_expert_gguf_matrix_gate_up<2, 1, ClampedSwiglu<10>>;
 
 // Gate/up and down in one dispatch. A down threadgroup polls its tile's ready word at most p.polls times, then marks
 // it given up, and the last gate/up arrival runs the tile. The intermediate needs coherent(device) on both sides.
@@ -529,7 +546,11 @@ using MoeExpertGgufChainedKernel = void(device bfloat *, device const MoeTileDes
   template [[host_name(Name "_chained_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                           \
       moe_expert_gguf_chained<Rows, 1, 0, SoftcappedSwiglu<4, 25>, Matrix>;                                          \
   template [[host_name(Name "_chained_mixed_s0_softcap4_25")]] kernel MoeExpertGgufChainedKernel                     \
-      moe_expert_gguf_chained<Rows, 2, 0, SoftcappedSwiglu<4, 25>, Matrix>;
+      moe_expert_gguf_chained<Rows, 2, 0, SoftcappedSwiglu<4, 25>, Matrix>;                                          \
+  template [[host_name(Name "_chained_clamp10")]] kernel MoeExpertGgufChainedKernel                                 \
+      moe_expert_gguf_chained<Rows, 1, 1, ClampedSwiglu<10>, Matrix>;                                                \
+  template [[host_name(Name "_chained_mixed_clamp10")]] kernel MoeExpertGgufChainedKernel                           \
+      moe_expert_gguf_chained<Rows, 2, 1, ClampedSwiglu<10>, Matrix>;
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m8", 8, false)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_m32", 32, false)
 MOE_CHAINED_INSTANCES("moe_expert_gguf_matrix", 32, true)

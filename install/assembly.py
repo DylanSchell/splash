@@ -16,7 +16,10 @@ model `splash generate` runs are named in generation_models.py):
                          a vision tower's tensors (SafetensorsCheckpoint.mm;
                          the engine's model-check names a tower's prefixes)
   target/<name>.gguf     the GGUF target, or the parts of a split one
-                         (GgufTarget.cpp findTargetGgufs)
+                         (GgufTarget.cpp findTargetGgufs), the last of them
+                         under the name the others imply where the variants
+                         share it, as DeepSeek-V4.1's Engram tables
+                         (upstream.shared_last_part)
   tokenizer/config.json  the same configuration again, from which the
                          server's AutoTokenizer.from_pretrained chooses the
                          tokenizer class
@@ -31,6 +34,8 @@ model `splash generate` runs are named in generation_models.py):
                          DraftCheckpoint.cpp), with the mask token's
                          embedding, draft/mask_embedding.safetensors, when
                          the release ships one
+  draft/<name>.gguf      a DeepSeek-V4.1 target's DSpark draft
+                         (ModelDescriptor.mm, DSpark.cpp)
   vision/<shard>         the MLX shards holding a vision tower's tensors
                          (VisionLoader.cpp, through SafetensorsCheckpoint.mm)
   vision/mmproj.gguf     the GGUF vision projector (VisionLoader.cpp)
@@ -422,6 +427,21 @@ def reused(record, *, language_only=False, local_draft=False):
     }
 
 
+def recorded_files(models_root: Path):
+    """Each file entry the assemblies under models_root record, by the path it
+    records (file_record), for reusing a digest a file whose path, size and
+    times are unchanged already has: a new selection of the same sources
+    reads none of them again. Records of another shape are skipped."""
+    entries = {}
+    resolved = models_root / ".resolved"
+    for assembly in sorted(resolved.iterdir()) if resolved.is_dir() else ():
+        record = recorded(assembly)
+        for entry in record["files"].values() if record else ():
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                entries.setdefault(entry["path"], entry)
+    return entries
+
+
 def matches_hub_model(record, model):
     """Compare Hub IDs, including the GGUF variant, without changing the
     installed spelling used in the record, source paths or cache identity."""
@@ -439,11 +459,23 @@ def family(path: Path):
 
 
 def vocabulary(path: Path) -> int:
-    """The vocabulary path serves: its draft's, which the engine refuses unless it is
-    its target's."""
-    size = models.read_json(Path(path) / "draft/config.json").get("vocab_size")
+    """The vocabulary the assembly path names serves: its DFlash2 draft's
+    (draft/config.json), which the engine refuses unless it is its target's
+    (ModelDescriptor.mm readDraftLayout). An assembly of no DFlash2 draft (a
+    DeepSeek-V4.1 DSpark GGUF, or none) serves its target's (config.json,
+    text_config's where it nests one)."""
+    draft = Path(path) / "draft/config.json"
+    if draft.exists():
+        config, name = models.read_json(draft), draft
+    else:
+        name = Path(path) / "config.json"
+        config = models.read_json(name)
+        text = config.get("text_config")
+        if isinstance(text, dict) and "vocab_size" in text:
+            config = text
+    size = config.get("vocab_size")
     if type(size) is not int or size <= 0:
-        raise models.ModelError(f"{path}/draft/config.json names no vocabulary size")
+        raise models.ModelError(f"{name} names no vocabulary size")
     return size
 
 

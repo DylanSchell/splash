@@ -38,12 +38,15 @@ void clear(const MetalBuffer &buffer, const char *name) {
     std::memset(writableContents(buffer, name), 0, buffer.sizeBytes());
 }
 
-// A state file slot: the first `cellBytes` of the cached cell's buffer, if any, then the context window.
+// What a state file slot holds of a state: the first `cellBytes` of the
+// buffer that holds its cached cell, unless the cell has no bytes, then its
+// context window, unless it has none (a model without a draft).
 std::vector<std::span<std::byte>> stateSpans(const MetalBuffer &cell, uint64_t cellBytes, const MetalBuffer &window) {
   std::vector<std::span<std::byte>> spans;
   if (cellBytes)
     spans.emplace_back(static_cast<std::byte *>(writableContents(cell, "state IO")), cellBytes);
-  spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
+  if (window)
+    spans.emplace_back(static_cast<std::byte *>(writableContents(window, "state IO")), window.sizeBytes());
   return spans;
 }
 
@@ -477,8 +480,10 @@ uint64_t QwenStateStorage::bytes(BufferCounts buffers) const noexcept {
 
 std::optional<uint32_t> QwenStateStorage::statesToActivate() const noexcept {
   const BufferCounts lacked = beyond(kLaneBuffers, idle());
-  // Cells of no bytes are never pooled.
-  if (lacked.rings || (lacked.cells && !emptyCell_))
+  // A lane takes no cell of the pool's when its cells have no bytes. No
+  // cached state holds draft rings; a model without a draft has rings of no
+  // bytes, which take nothing.
+  if ((lacked.rings && layout_.draft.ringBytes()) || (lacked.cells && !emptyCell_))
     return std::nullopt;
   return lacked.windows;
 }
@@ -645,9 +650,10 @@ QwenStateStorage::snapshotToDisk(uint32_t index, std::function<void()> completio
         const GdnParityBuffers cached = cachedCellBuffers(backend_, staging_->buffer, layout_.target);
         code(true, current(index), cached);
         roundToCodes(current(index), cached);
-        const MetalBuffer &from = window(index);
-        std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
-                    from.sizeBytes());
+        // A model without a draft keeps no window.
+        if (const MetalBuffer &from = window(index))
+          std::memcpy(staged.data() + layout_.target.cachedCellBytes(), writableContents(from, "context window"),
+                      from.sizeBytes());
       },
       layout_, source.metadata.lengths, std::move(completion));
 }

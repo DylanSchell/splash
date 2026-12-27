@@ -42,6 +42,10 @@ struct DraftSelectorBuffers final {
   metal::MetalBuffer inputTokens;
   metal::MetalBuffer treeRows;
   metal::MetalBuffer laneRows;
+  // The candidate indices each tree row drew, in the order drawn (uint8
+  // [SPLASH_TREE_CHILDREN], 0xff past them), which DSpark's Markov step reads
+  // for its sampled verify rows.
+  metal::MetalBuffer treeDraws = {};
 };
 
 // logit(estimate) = slope * logit(q) + intercepts[proposal position], the last one's at the positions past it.
