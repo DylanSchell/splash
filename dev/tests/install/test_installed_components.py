@@ -536,7 +536,7 @@ class InstalledComponentsTests(unittest.TestCase):
         _, hold = assembly.hold(component)
         with hold:
             upstream.remove(pinned)
-            with self.assertRaisesRegex(models.ModelError, "being served"):
+            with self.assertRaisesRegex(models.ModelError, "is in use"):
                 upstream.remove(base)
         link = assembly.component_link(base.models_root, base.link)
         self.assertEqual(link.resolve(), component)

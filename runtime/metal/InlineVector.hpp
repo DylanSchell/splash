@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace splash::metal {
 
@@ -31,6 +32,10 @@ public:
   InlineVector() noexcept = default;
 
   InlineVector(std::initializer_list<T> values) { append(values.begin(), values.end()); }
+
+  // A std::vector's elements, as callers that built a list before the inline
+  // one was introduced pass them (DeepSeek-V4.1's ops).
+  InlineVector(std::vector<T> values) { append(values.begin(), values.end()); }
 
   InlineVector(const InlineVector &other) { append(other.begin(), other.end()); }
 

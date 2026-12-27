@@ -467,12 +467,12 @@ class PhoneTest(ReferencesTest):
 
     def test_a_picture_of_too_many_pixels_is_told_so_alone(self):
         path = self.root / "a.jpg"
-        for side in (9800, 15000):
+        for side in (12000, 15000):
             path.write_bytes(with_header_size(photo_bytes(64, 64), side, side))
             with self.subTest(side=side), warnings.catch_warnings():
                 warnings.simplefilter("error")
                 refused = self.refusal(references.for_qwen_picture, [path])
-                self.assertIn("a PNG or JPEG file of at most 32 megapixels", refused)
+                self.assertIn("a PNG or JPEG file of at most 64 megapixels", refused)
 
     def test_a_transparent_heic_is_over_white(self):
         path = self.root / "a.png"

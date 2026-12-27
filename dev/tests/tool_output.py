@@ -2,7 +2,7 @@
 
 from server import output, tool_schema
 from server.backend import CallbackStreamer
-from server.chat_format import FLINT, INKLING2, MUSE_GLIMMER, QWEN, QWEN_XML
+from server.chat_format import DEEPSEEK, FLINT, INKLING2, MUSE_GLIMMER, QWEN, QWEN_XML
 
 
 def argument_grammar(schema, syntax=QWEN_XML):
@@ -42,7 +42,7 @@ class Reader(output.OutputReader):
     ):
         chat_format = chat_format or next(
             each
-            for each in (QWEN, FLINT, INKLING2, MUSE_GLIMMER)
+            for each in (QWEN, FLINT, DEEPSEEK, INKLING2, MUSE_GLIMMER)
             if each.call_syntax is syntax
         )
         super().__init__(
@@ -103,6 +103,11 @@ def read_output(
     events = put(reader, text, size)
     content, calls, owed = reader.finish(incomplete)
     return content, calls, events + owed
+
+
+def project(text, policy, request_id="test", *, incomplete=False, size=None, syntax=QWEN_XML):
+    """The content, the calls and the events of `text`: read_output, as the formats' tests name it."""
+    return read_output(text, policy, request_id, incomplete=incomplete, size=size, syntax=syntax)
 
 
 def streamed_text(events):

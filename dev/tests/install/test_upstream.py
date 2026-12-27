@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,8 +29,10 @@ from dev.tests.installer_fixtures import (
     CONFIGS,
     DENSE,
     DRAFT_COMMIT,
+    DRAFTLESS,
     FLINT,
     GGUF_CONFIGS,
+    GGUF_ONLY,
     INKLING,
     ISTA,
     ISTA_FIRST,
@@ -423,7 +426,7 @@ class UpstreamTest(unittest.TestCase):
         _, held = assembly.hold(selection(self.root).link)
         status, refusal = splash("remove", MODEL, answer="y\n")
         self.assertEqual(status, 1)
-        self.assertRegex(refusal, f"^error: {MODEL} is being served")
+        self.assertRegex(refusal, f"^error: {MODEL} is in use: stop the server or the generation")
         held.close()
         self.assertEqual(
             splash("remove", MODEL, answer="y\n"),
@@ -435,6 +438,15 @@ class UpstreamTest(unittest.TestCase):
         shutil.rmtree(self.cache / hub.folder_name(other))
         lacking = f"{other}  {draft}  {'c' * 12}  files missing\n"
         self.assertEqual(splash("list"), (0, lacking))
+
+    def test_every_family_names_its_own_draft_repository(self):
+        repos = [family.draft_repo for family in families.FAMILIES if family.draft_repo]
+        # The drafts a family named before are no family's now.
+        repos += [repo for family in families.FAMILIES for repo in family.former_drafts]
+        for repo in repos:
+            with self.subTest(repo=repo):
+                self.assertEqual(models.validate_repo_id(repo), repo)
+        self.assertEqual(len(set(repos)), len(repos))
 
     def test_a_former_draft_stands_in_until_a_start_reaches_the_hub(self):
         """A start pinned to a target commit never asks for the draft again."""
@@ -556,8 +568,12 @@ class UpstreamTest(unittest.TestCase):
         self.assertIsNone(upstream._reasoning(MOE.name, files))
 
     def test_family_is_identified_by_architecture_not_name(self):
-        # The engine's model-check, with and without the draft.
+        # The engine's check (its model-check command), with and without the
+        # draft, of each family's MLX checkpoint (Inkling 2's release's); a
+        # family that loads from a GGUF alone has none.
         for family in families.FAMILIES:
+            if family in GGUF_ONLY:
+                continue
             config = mlx_target(self.root / family.name, family) / "config.json"
             draft = draft_dir(self.root / family.name / "draft", family)
             vision = "safetensors" if family.vision else "none"
@@ -568,6 +584,14 @@ class UpstreamTest(unittest.TestCase):
                 )
 
         # Also of a GGUF: another family's draft is refused.
+
+        # Qwen3.8-Flash-Next, Flint, Inkling 2 and DeepSeek-V4.1-Flash load
+        # from a GGUF too: the config the installer derives from it and its
+        # header name the family, with and without its draft (Flint's flat
+        # config, its release's keys, and a test draft naming one of its
+        # reserved tokens as its mask; Inkling 2's release draft;
+        # DeepSeek-V4.1-Flash, which has none, by its release's config), and
+        # another family's draft is refused.
         def headers(family):
             directory = self.root / family.name / "target"
             directory.mkdir(parents=True, exist_ok=True)
@@ -579,7 +603,12 @@ class UpstreamTest(unittest.TestCase):
         for family in GGUF_CONFIGS:
             configs = CONFIGS / family.name.lower()
             gguf_check = headers(family)
-            for arguments in ({}, {"draft": configs / "draft" / "config.json"}):
+            drafts = (
+                ({},)
+                if family in DRAFTLESS
+                else ({}, {"draft": configs / "draft" / "config.json"})
+            )
+            for arguments in drafts:
                 self.assertIs(
                     upstream.check_model(
                         "gguf",
@@ -591,6 +620,21 @@ class UpstreamTest(unittest.TestCase):
                     family,
                 )
         # Inkling 2's GGUF in Unsloth's own layout names its family too.
+
+        for family in DRAFTLESS:
+            configs = CONFIGS / family.name.lower()
+            with self.assertRaisesRegex(
+                models.ModelError, "decodes without a DFlash2 draft"
+            ):
+                upstream.check_model(
+                    "gguf",
+                    "none",
+                    configs / "config.json",
+                    draft=draft_dir(self.root / "draft", DENSE) / "config.json",
+                    **headers(family),
+                )
+        # Inkling 2's GGUF in Unsloth's own layout (the root files of
+        # unsloth/Inkling-2-Mini-GGUF) names its family too.
         unsloth = self.root / "inkling2" / "target"
         unsloth.mkdir(parents=True)
         write_target(
@@ -1223,6 +1267,71 @@ class UpstreamTest(unittest.TestCase):
             "draft/" + upstream.DRAFT_MASK_EMBEDDING,
             assembly.verify(chosen.link)["files"],
         )
+
+    def test_draft_model_none_installs_the_target_alone(self):
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            "someone/my-favourite-model", "a" * 40, lambda p: mlx_target(p, MOE)
+        )
+        chosen = selection(
+            self.root, "someone/my-favourite-model", draft_model=models.NO_DRAFT
+        )
+        self.prepare(chosen)
+        self.prepare(chosen)
+        self.assertNotIn(MOE.draft_repo, [repo for repo, _ in fake.requests])
+        record = assembly.verify(chosen.link)
+        self.assertEqual(
+            record["sources"]["draft"], {"repo": models.NO_DRAFT, "revision": None}
+        )
+        self.assertFalse((chosen.link / "draft").exists())
+
+    def test_source_assembly_pairs_the_draft_by_architecture(self):
+        fake = FakeHub(self, self.cache)
+        fake.publish(
+            "someone/my-favourite-model", "a" * 40, lambda p: mlx_target(p, MOE)
+        )
+        fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
+        # The name says nothing about the model; the configuration does.
+        chosen = selection(self.root, "someone/my-favourite-model")
+        self.prepare(chosen)
+        self.assertEqual(
+            fake.requests,
+            [
+                ("someone/my-favourite-model", None),
+                (MOE.draft_repo, None),
+            ],
+        )
+        record = assembly.verify(chosen.link)
+        self.assertEqual(record["family"], MOE.name)
+        # Quantized weights load the same under --weights auto, so the app does not
+        # offer it.
+        self.assertIs(record["quantizable_weights"], False)
+        self.assertEqual(
+            record["sources"],
+            {
+                "target": {"repo": chosen.model, "revision": "a" * 40},
+                "draft": {"repo": MOE.draft_repo, "revision": DRAFT_COMMIT},
+            },
+        )
+        self.assertEqual(record["vision_format"], "none")
+        self.assertFalse((chosen.link / "manifest.json").exists())
+        self.assertFalse((chosen.link / "vision").exists())
+        snapshot = fake.snapshot(chosen.model, "a" * 40)
+        for name in ("tokenizer.json", "tokenizer_config.json"):
+            self.assertEqual(
+                (chosen.link / "tokenizer" / name).readlink(), snapshot / name
+            )
+        # The paths the native loaders and the tokenizer read (assembly.py),
+        # and no other copy of the configuration.
+        for name in ("config.json", "tokenizer/config.json"):
+            self.assertEqual((chosen.link / name).readlink(), snapshot / "config.json")
+        self.assertFalse((chosen.link / "target/config.json").exists())
+        self.assertEqual(
+            (chosen.link / "draft/model.safetensors").read_bytes(), b"draft"
+        )
+        (snapshot / "tokenizer.json").write_text("changed size")
+        with self.assertRaises(models.ModelError):
+            assembly.verify(chosen.link)
 
     def test_mlx_vision_links_only_the_shards_holding_the_tower(self):
         shards = {
@@ -3023,6 +3132,25 @@ class UpstreamTest(unittest.TestCase):
                 with self.assertRaises(models.ModelError):
                     assembly.vocabulary(broken)
 
+    def test_an_installation_of_no_dflash_draft_serves_its_targets_vocabulary(self):
+        """A DSpark GGUF draft, or none, has no draft/config.json: the
+        target's config.json (its text_config where it nests one) names the
+        vocabulary."""
+        for config, size in (
+            ('{"vocab_size": 129280}', 129280),
+            ('{"vocab_size": 1, "text_config": {"vocab_size": 248320}}', 248320),
+        ):
+            with self.subTest(config=config):
+                root = self.root / f"draftless-{size}"
+                (root / "draft").mkdir(parents=True)
+                (root / "config.json").write_text(config)
+                self.assertEqual(assembly.vocabulary(root), size)
+        broken = self.root / "draftless-broken"
+        broken.mkdir()
+        (broken / "config.json").write_text("{}")
+        with self.assertRaises(models.ModelError):
+            assembly.vocabulary(broken)
+
     def test_a_recorded_path_that_climbs_out_of_its_snapshot_is_never_freed(self):
         fake, chosen = self.installed()
         record = assembly.recorded(chosen.link)
@@ -3617,6 +3745,139 @@ class UpstreamTest(unittest.TestCase):
                     errors.getvalue(),
                     f"error: {MODEL} is not installed in {self.root}\n",
                 )
+
+
+class DSparkDraftTest(unittest.TestCase):
+    """DeepSeek-V4.1-Flash's DSpark drafts: the one dspark*.gguf file of a
+    repository, or a --draft-model GGUF whatever its name, linked as
+    draft/<name>.gguf."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.target = types.SimpleNamespace(
+            family=families.named("DeepSeek-V4.1-Flash")
+        )
+
+    def files(self, *names):
+        paths = {}
+        for name in names:
+            (self.root / name).write_bytes(b"GGUF")
+            paths[name] = self.root / name
+        return paths
+
+    def test_a_repository_installs_its_one_dspark_gguf(self):
+        paths = self.files("dspark-Model-Q8_0.gguf", "Model-Q4_K_M.gguf", "config.json")
+        repo = hub.Repository("unsloth/Model-GGUF", "a" * 40, set(paths), paths)
+        self.assertEqual(
+            upstream.draft_files(repo, self.target),
+            {"draft/dspark-Model-Q8_0.gguf": paths["dspark-Model-Q8_0.gguf"]},
+        )
+
+    def test_a_repository_of_none_or_several_is_refused(self):
+        for names in (("Model-Q4_K_M.gguf",), ("dspark-a.gguf", "DSpark-b.gguf")):
+            paths = self.files(*names)
+            repo = hub.Repository("unsloth/Model-GGUF", "a" * 40, set(paths), paths)
+            with (
+                self.subTest(names=names),
+                self.assertRaisesRegex(
+                    models.ModelError, "does not hold one DSpark GGUF"
+                ),
+            ):
+                upstream.draft_files(repo, self.target)
+
+    def test_a_local_gguf_is_the_draft_whatever_its_name(self):
+        path = self.files("my-draft.gguf")["my-draft.gguf"]
+        repo = hub.Repository.local_draft(path)
+        self.assertEqual(
+            upstream.draft_files(repo, self.target), {"draft/my-draft.gguf": path}
+        )
+
+    def test_a_release_drafts_with_its_own_drafter(self):
+        family = self.target.family
+        for target, draft in (
+            (
+                "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+                "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+            ),
+            (
+                "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+                "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+            ),
+            (
+                "someone/deepseek-v4.1-flash-1214-gguf",
+                "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+            ),
+            ("someone/DeepSeek-V4.1-Flash-GGUF", None),
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    families.release_draft(family, target).draft_repo, draft
+                )
+        qwen = families.named("Qwen4-35B-A3B")
+        self.assertIs(
+            families.release_draft(qwen, "AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF"),
+            qwen,
+        )
+
+    def test_a_start_without_draft_model_resolves_its_releases_drafter(self):
+        """Without --draft-model a 1214 target asks for the 1214 drafter; with
+        --draft-model none, and for a target of no known release, it decodes
+        without one, as before."""
+        asked = []
+
+        def resolve(name, *args, **kwargs):
+            asked.append(name)
+            return hub.Repository(name, "a" * 40, frozenset())
+
+        def target(name):
+            return types.SimpleNamespace(
+                name=name, listed=True, unreachable_reason=None, unreachable_kind=None
+            )
+
+        def selection(draft_model=None):
+            return types.SimpleNamespace(
+                draft_model=draft_model, draft_revision=None, revision=None, link=None
+            )
+
+        family = self.target.family
+        with mock.patch.object(hub.Repository, "resolve", side_effect=resolve):
+            draft = upstream._resolve_draft(
+                family,
+                selection(),
+                None,
+                target("AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"),
+            )
+            self.assertEqual(draft.name, "unsloth/DeepSeek-V4.1-Flash-1214-GGUF")
+            self.assertEqual(asked, ["unsloth/DeepSeek-V4.1-Flash-1214-GGUF"])
+            for chosen, name in (
+                (models.NO_DRAFT, "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"),
+                (None, "someone/DeepSeek-V4.1-Flash-GGUF"),
+            ):
+                with self.subTest(draft_model=chosen, target=name):
+                    self.assertIs(
+                        upstream._resolve_draft(
+                            family, selection(chosen), None, target(name)
+                        ),
+                        upstream.NO_DRAFT,
+                    )
+        self.assertEqual(len(asked), 1)
+
+    def test_draft_model_keeps_the_name_of_a_link_to_a_blob(self):
+        # A Hub cache's snapshot links each file to its blob, which has no
+        # .gguf name.
+        blob = self.root / ("b" * 64)
+        blob.write_bytes(b"GGUF")
+        link = self.root / "dspark-Model-Q8_0.gguf"
+        link.symlink_to(blob)
+        with contextlib.chdir(self.root):
+            self.assertEqual(
+                models.parse_draft_model("dspark-Model-Q8_0.gguf"), str(link)
+            )
+        self.assertEqual(
+            hub.Repository.local_draft(link).files, {"dspark-Model-Q8_0.gguf"}
+        )
 
 
 if __name__ == "__main__":

@@ -149,7 +149,7 @@ class GeneratedTurnsTests(HarnessTestCase):
     def test_a_changed_call_keeps_the_tokens_before_it(self):
         for self.family in served():
             chat_format = self.family.chat_format
-            opens = self.family.added[chat_format.call_syntax.call_tag]
+            opens = self.family.added[chat_format.call_syntax.call_marker]
             allowed = chat_format.calls_in_reasoning
             for message in [CALL_IN_REASONING] * allowed + [CALL]:
                 with self.subTest(self.family.name, content=message["content"]):

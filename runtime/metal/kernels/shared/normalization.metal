@@ -117,6 +117,10 @@ NORM_RMS(norm_rms_f32_input_e5, float, bfloat, bfloat, RmsEpsilonE5)
 NORM_RMS(norm_rms_f32_input_e5_f32, float, bfloat, float, RmsEpsilonE5)
 NORM_RMS(norm_rms_f32_rows_e5, float, float, bfloat, RmsEpsilonE5)
 NORM_RMS(norm_rms_f32_rows_e5_f32, float, float, float, RmsEpsilonE5)
+NORM_RMS(norm_rms_e20, bfloat, bfloat, bfloat, RmsEpsilonE20)
+NORM_RMS(norm_rms_e20_f32, bfloat, bfloat, float, RmsEpsilonE20)
+NORM_RMS(norm_rms_f32_input_e20_f32, float, bfloat, float, RmsEpsilonE20)
+NORM_RMS(norm_rms_f32_rows_e20_f32, float, float, float, RmsEpsilonE20)
 #undef NORM_RMS
 
 // Adds the normed row to the fp32 residual stream in place; each thread stores only columns it alone reads.

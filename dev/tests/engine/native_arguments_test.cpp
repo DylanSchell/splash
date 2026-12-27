@@ -269,6 +269,9 @@ void testServerCommandLines(const char *path) {
        [](NativeArguments &read) { read.resources.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
+      {"route_prior", [](NativeArguments &read) { read.resources.routePrior = {0.1f, 2}; }},
+      // No prior is the engine's default, which the server leaves out.
+      {"route_prior_default", [](NativeArguments &read) { read.resources.routePrior = {0.0f, 0}; }},
       {"expert_file_cache", [](NativeArguments &read) { read.resources.expertFileCache = true; }},
       {"expert_file_cache_off", [](NativeArguments &) {}},
       {"sparse_kv_memory", [](NativeArguments &read) { read.resources.sparseKvMemory = 1200 * (kGiB >> 10); }},
@@ -293,6 +296,7 @@ void testServerCommandLines(const char *path) {
            a.aneFfn.enabled == b.aneFfn.enabled && a.aneFfn.recalibrate == b.aneFfn.recalibrate &&
            a.pleMemory == b.pleMemory && a.pleFileCache == b.pleFileCache &&
            a.expertMemory == b.expertMemory && a.numExperts == b.numExperts && a.expertFileCache == b.expertFileCache &&
+           a.routePrior.prior == b.routePrior.prior && a.routePrior.protectedRanks == b.routePrior.protectedRanks &&
            a.sparseKvMemory == b.sparseKvMemory && a.kvSpillAlways == b.kvSpillAlways &&
            a.verifyRows == b.verifyRows && a.int8Activations == b.int8Activations &&
            a.weights == b.weights && a.lanes == b.lanes;
@@ -390,23 +394,23 @@ void testStreamedMemoryAndSpill() {
 void testNumExperts() {
   const Qwen4ModelDirectory model;
   const NativeArguments trained = parse(model, {"auto", "auto", "--num-experts", "16"});
-  const auto *layout = std::get_if<model::Qwen4ExpLayout>(&trained.model.target);
-  require(trained.numExperts == 16 && layout && layout->experts == 256 && layout->expertsPerToken == 16,
+  const auto *layout = std::get_if<model::Qwen4ExpLayout>(&trained.resources.model.target);
+  require(trained.resources.numExperts == 16 && layout && layout->experts == 256 && layout->expertsPerToken == 16,
           "--num-experts did not replace the Qwen4 target's routed count each token uses");
-  require(parse(model, {"auto", "auto", "--num-experts", "256"}).numExperts == 256,
+  require(parse(model, {"auto", "auto", "--num-experts", "256"}).resources.numExperts == 256,
           "--num-experts refused the most experts a Qwen4 target serves");
   const Qwen4ModelDirectory pruned{128, true};
-  require(parse(pruned, {"auto", "auto", "--num-experts", "128"}).numExperts == 128,
+  require(parse(pruned, {"auto", "auto", "--num-experts", "128"}).resources.numExperts == 128,
           "--num-experts refused the most experts a pruned Qwen4 target serves");
 
   // A routing scale of its trained top-k's own stays with that count: an
   // override to the trained count changes nothing, another is refused.
   const Inkling2ModelDirectory inkling;
   const NativeArguments inklingTrained = parse(inkling, {"auto", "auto"});
-  const auto *inklingLayout = std::get_if<model::Inkling2LoopLayout>(&inklingTrained.model.target);
+  const auto *inklingLayout = std::get_if<model::Inkling2LoopLayout>(&inklingTrained.resources.model.target);
   require(inklingLayout && inklingLayout->expertRoutedScale == 8.0F && inklingLayout->expertsPerToken == 8,
           "the Inkling-2-Mini fixture does not scale its routing by 8 at its top 8");
-  require(parse(inkling, {"auto", "auto", "--num-experts", "8"}).numExperts == 8,
+  require(parse(inkling, {"auto", "auto", "--num-experts", "8"}).resources.numExperts == 8,
           "--num-experts refused Inkling-2-Mini's trained top-k");
 
   const ModelDirectory dense;
@@ -487,6 +491,10 @@ void testRefusals() {
             "--expert-memory requires a positive byte count, auto or off");
   for (const char *size : {"0", "off", "1200M", ""})
     refuses({"auto", "auto", "--sparse-kv-memory", size}, "--sparse-kv-memory requires a positive byte count or auto");
+  for (const char *prior : {"1", "1.5", "-0.1", "nan", "inf", "low", ""})
+    refuses({"auto", "auto", "--route-prior", prior}, "--route-prior requires a number in [0, 1)");
+  for (const char *ranks : {"-1", "1.5", "two", ""})
+    refuses({"auto", "auto", "--route-protect", ranks}, "--route-protect requires a nonnegative integer");
   for (const char *spill : {"never", "auto", ""})
     refuses({"auto", "auto", "--kv-spill", spill}, "--kv-spill requires always");
   refuses({"auto", "auto", "--kv-window-trim", "off"}, "unexpected argument --kv-window-trim");
@@ -560,9 +568,10 @@ void testRefusals() {
                  "serve-native requires MODEL_DIRECTORY, MAX_CONTEXT and MAX_MEMORY_BYTES");
   commandRefused({"serve-native", (model.path() / "missing").string(), "auto", "auto"},
                  "MODEL_DIRECTORY must name an existing directory");
+  // A model installed without a draft holds target/ alone.
   const test::TemporaryDirectory empty("splash-native-arguments-empty");
   commandRefused({"serve-native", empty.path().string(), "auto", "auto"},
-                 "MODEL_DIRECTORY must hold the model's target/ and draft/ directories");
+                 "MODEL_DIRECTORY must hold the model's target/ directory");
 }
 
 } // namespace

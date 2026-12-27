@@ -115,7 +115,7 @@ SafetensorsTargetLoader::SafetensorsTargetLoader(metal::MetalBackend &backend, W
                                                  SparseRowStoreOptions table, ExpertStoreOptions experts,
                                                  gguf::Float16Weights weights)
     : TargetImages(backend, images, std::shared_ptr<std::vector<gguf::Image>>(planned, &planned->images),
-                   [planned] { planned->checkpoint.checkUnchanged(); }, plan.layerImages,
+                   [planned] { planned->checkpoint.checkUnchanged(); }, plan.layerImages, 0,
                    std::move(table), experts, weights),
       planned_(std::move(planned)) {
   const gguf::PlanOptions options = readingValues(planOptions());

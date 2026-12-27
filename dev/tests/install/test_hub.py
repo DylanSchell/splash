@@ -84,6 +84,8 @@ class DownloadTest(unittest.TestCase):
         # Chunks counted on the network bar, the file written once all have come.
         self.xet = False
         self.overhead = 0
+        # The bytes the Hub lists for the files, which the written blobs take.
+        self.listed = {}
         # As report_json_progress has them, the bars draw nothing.
         from huggingface_hub.utils import disable_progress_bars, enable_progress_bars
 
@@ -121,10 +123,10 @@ class DownloadTest(unittest.TestCase):
         from huggingface_hub.utils import tqdm
         from huggingface_hub.utils.tqdm import _create_progress_bar
 
-        self.assertEqual(max_workers, 1)
+        self.workers.append(max_workers)
         # Without a class of ours it draws bars of its own, one for each call.
         self.assertIsNotNone(tqdm_class)
-        self.downloads += allow_patterns
+        self.downloads.append(sorted(allow_patterns))
         # As huggingface_hub makes it, with the caller's class.
         network = self.network = _create_progress_bar(
             cls=tqdm_class or tqdm,
@@ -149,6 +151,9 @@ class DownloadTest(unittest.TestCase):
                         self.after_chunk(self.done)
                     if self.xet:
                         file.write(FILES[name])
+                    # A size the Hub lists for the file that FILES does not hold whole.
+                    if name in self.listed:
+                        file.truncate(self.listed[name])
                 partial.rename(target)
             self.snapshot.mkdir(parents=True, exist_ok=True)
             if not (self.snapshot / name).is_symlink():
@@ -170,6 +175,7 @@ class DownloadTest(unittest.TestCase):
         )
 
     def download(self, names=WEIGHTS, *, json_progress=True, listed=None, within=None):
+        self.listed = listed or {}
         with (
             mock.patch.object(hub, "json_progress", json_progress),
             contextlib.redirect_stdout(self.stdout),

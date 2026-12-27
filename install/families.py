@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
@@ -16,6 +16,7 @@ if __name__ == "__main__" and not __package__:
 
 from server import serve_options
 from server.chat_format import (
+    DEEPSEEK,
     FLINT,
     INKLING2,
     MUSE_GLIMMER,
@@ -55,6 +56,9 @@ QWEN3_5_122B_SAMPLING = SamplingDefaults(temperature=0.6, top_p=0.95, top_k=20)
 # What Flint's GGUF release states (general.sampling.temp, top_p, top_k),
 # which are Qwen's numbers.
 FLINT_SAMPLING = SamplingDefaults(temperature=1.0, top_p=0.95, top_k=20)
+# What DeepSeek publishes with its models: temperature 1.0, top_p 1.0, and no
+# top_k.
+DEEPSEEK_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
 # What Inkling 2's GGUF release states (general.sampling.temp, top_p, top_k):
 # temperature 1.0 over every token.
 INKLING2_SAMPLING = SamplingDefaults(temperature=1.0, top_p=1.0, top_k=0)
@@ -112,8 +116,12 @@ QWEN4_TOKENIZER = TokenizerRelease(
 class ModelFamily:
     # As the engine names it.
     name: str
-    # Installations follow its default branch, as they follow the target's.
-    draft_repo: str
+    # The repository of the DFlash2 draft released for the family, as its
+    # release publishes it (config.json and BF16 safetensors). Installations
+    # follow its default branch as they follow the target's. None while no
+    # draft is released for the family: an installation decodes without one
+    # unless --draft-model names one.
+    draft_repo: str | None
     # How the family's model reasons and calls tools, and the tokens it
     # shares with the engine (server/chat_format.py).
     chat_format: ChatFormat
@@ -122,6 +130,22 @@ class ModelFamily:
     # Whether the family's models have a vision tower, which an installation loads
     # unless --language-only; without one they serve text only.
     vision: bool = True
+    # Whether the family's drafts are DSpark GGUFs, the one dspark*.gguf file
+    # of a repository or a local file (DeepSeek-V4.1-Flash's own drafter),
+    # rather than DFlash2 checkpoints.
+    dspark: bool = False
+    # The drafts of the family's releases, (marker, repository), for a
+    # family whose drafts fit only their own release (DeepSeek-V4.1-Flash's
+    # DSpark drafters): a target whose repository's name holds a marker,
+    # case ignored, drafts with that repository's draft unless
+    # --draft-model names another or none (release_draft).
+    release_drafts: tuple[tuple[str, str], ...] = ()
+    # How its tower takes images (server/images.py), and the weight types of
+    # the GGUF vision projectors (mmproj) an installation loads for it, in
+    # the order it prefers them when a repository holds several
+    # (upstream.select_vision). Qwen's tower loads only exact ones, which
+    # preparation copies or converts without rounding; Inkling's also Q8_0,
+    # last, whose projections preparation keeps in Q8_0.
     image_format: ImageFormat = QWEN_IMAGES
     # The weight types of the GGUF projectors its tower loads, the preferred first.
     projectors: tuple[str, ...] = ("BF16", "F32", "F16", "Q8_0")
@@ -179,6 +203,25 @@ FAMILIES = (
     ),
     # It has no vision tower.
     ModelFamily("Flint", "incoai/Flint-DFlash2", FLINT, FLINT_SAMPLING, vision=False),
+    # Splash serves its text alone. A target of the 1214 or 1017 release
+    # drafts with that release's DSpark drafter (8 GB beside the target's
+    # weights) unless --draft-model names another or none; one whose
+    # repository names neither, or a local file, decodes without one.
+    ModelFamily(
+        "DeepSeek-V4.1-Flash",
+        None,
+        DEEPSEEK,
+        DEEPSEEK_SAMPLING,
+        vision=False,
+        dspark=True,
+        release_drafts=(
+            ("Flash-1214", "unsloth/DeepSeek-V4.1-Flash-1214-GGUF"),
+            ("Flash-1017", "unsloth/DeepSeek-V4.1-Flash-1017-GGUF"),
+        ),
+    ),
+    # Its vision tower is its release's and its MLX conversions' own, and an
+    # inkling2v projector beside its GGUFs: Unsloth publishes it in BF16, F16
+    # and F32, ggml-org in BF16 and Q8_0.
     ModelFamily(
         "Inkling-2-Mini",
         "incoai/Inkling-2-Mini-DFlash2",
@@ -217,7 +260,18 @@ def named(name):
     return next((family for family in FAMILIES if family.name == name), None)
 
 
-# As ServeOption.needs, for the launcher's own options.
+def release_draft(family, target):
+    """family, whose draft_repo is the draft of the release of target, a
+    repository's name, where family.release_drafts names one for it."""
+    for marker, repo in family.release_drafts:
+        if marker.lower() in target.lower():
+            return replace(family, draft_repo=repo)
+    return family
+
+
+# The fact a model's family must have for an option of the launcher's own,
+# beside the shared ones (serve_options.SERVE_OPTIONS), to act on it, as
+# ServeOption.needs names one: --language-only leaves out a vision tower.
 LAUNCHER_NEEDS = {"--language-only": "vision"}
 
 

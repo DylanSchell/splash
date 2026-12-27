@@ -790,6 +790,7 @@ class Frontend:
             body.get("parallel_tool_calls", True),
             responses_tools,
             declarations=[*leading, *(message["tools"] for message in later)],
+            syntax=self.chat_format.call_syntax,
         )
         # A call that opens like one of the format's own frames would never be read as a call.
         for name in sorted(tool_policy.names if tool_policy is not None else ()):
@@ -823,9 +824,10 @@ class Frontend:
             body.get("response_format")
         )
         # Render PDFs only after every check: a render can hold the only PDF worker for a long time.
-        messages = render_files(messages, deadline=deadline, without_slot=without_slot)
-        if self.chat_format.call_syntax.arguments != "object":
-            messages = template_messages(messages)
+        messages = template_messages(
+            render_files(messages, deadline=deadline, without_slot=without_slot),
+            syntax=self.chat_format.call_syntax,
+        )
         return Prompt(
             messages=messages,
             tools=tools,
@@ -1004,12 +1006,18 @@ class Frontend:
         remaining_request_time(deadline)
         thinking, generation_prompt_tokens = False, 0
         if add_generation_prompt:
-            thinking, generation_prompt_tokens = _generation_prompt(
-                chat_template.generation_prompt(options),
-                rendered,
-                tokens,
-                self.chat_format,
-            )
+            probed = chat_template.generation_prompt(options)
+            # A template may write no generation prefix after the assistant's own turn (DeepSeek's ends it with
+            # its stop token): the prompt then ends the turn as it is.
+            if messages and messages[-1]["role"] == "assistant" and not rendered.endswith(probed[0]):
+                thinking, generation_prompt_tokens = False, 0
+            else:
+                thinking, generation_prompt_tokens = _generation_prompt(
+                    probed,
+                    rendered,
+                    tokens,
+                    self.chat_format,
+                )
         head_tokens = _head_tokens(messages, tools, tokens, self.turn_openings)
         turn = (
             self.prompt_tokenizer.open_turn(marked, tokens, cache_salt)
@@ -1211,15 +1219,17 @@ class Frontend:
         )
 
     def _call_openings(self, policy, thinking):
-        """For each strict tool, the tokens that begin its call, and the error if the parser refuses its parameters."""
+        """The tokens that begin each strict tool's call as a turn's first,
+        after the close of the reasoning the generation prompt opened. Its
+        parameter names may come next, so a tool with more of them than the
+        parser admits fails there."""
         chat_format = self.chat_format
         reasoning = [chat_format.think_end_id] if thinking else []
         return [
             (
                 reasoning
                 + self._tokenize(
-                    chat_format.call_syntax.call_tag
-                    + chat_format.call_syntax.function_opening(name),
+                    chat_format.call_syntax.opening(name),
                 ),
                 f"tool {name} has too many parameters to constrain",
             )

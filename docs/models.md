@@ -445,6 +445,59 @@ A release whose quantized token table may lose the mask token's row ships that r
 in `mask_embedding.safetensors`: on Ornith-1.5-122B's UD-Q4_K_XL its draft then
 proposed 4.7 accepted tokens a step on code, against 2.3 without.
 
+DeepSeek-V4.1-Flash decodes with its own block drafter, DSpark: that of the
+release its repository's name holds unless `--draft-model` names another or
+`none` (`families.release_draft`; unsloth's 1214 and 1017 repositories, as
+the drafters fit only their own release), and none for a target whose name
+holds neither or a local target. A draft is the one `dspark*.gguf` at the
+root of a repository
+(unsloth's `unsloth/DeepSeek-V4.1-Flash-1017-GGUF` holds
+`dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`, 8.0 GB), or a local GGUF of any
+name, installed as `draft/<name>.gguf` (`upstream.dspark_files`); without it
+a cycle verifies each lane's anchor and the chain the host proposes for it, if
+any, as under `--draft-model none`. The GGUF (architecture `dflash`,
+`model/DSpark.hpp`) holds three of the family's layers, of window attention
+alone and 128 experts each (top 3, MXFP4), the projection and norm of its view
+of the target's rows (`fc`, `enc.output_norm`), its output norm, a Markov head
+of rank 256 and a confidence head; it borrows the target's token table and
+head, and the engine checks it against the target when the model loads
+(`readDSparkLayout`). For each row DSpark reads, the target writes the mean of
+its four streams at the input of DSpark's target layers (37, 38 and 39), which
+DSpark projects and norms into the context row its rings' latents are computed
+from (`DSparkDraft`). A cycle drafts a block of five rows, the anchor and four
+noise tokens (the target's embedding of the GGUF's
+`tokenizer.ggml.mask_token_id`, 128799, which becomes the target's mask
+token), whose rows attend each other and their lane's ring of the last 128
+positions; the target's head gives their logits, and the Markov head's chain
+from the anchor proposes each row's token, the argmax of its logits plus the
+bias it projects from the embedding of the token before it, at the confidence
+of the sigmoid of the confidence head's score (`dspark_markov_step`). Its
+proposals are a lane's tree, a chain (`dspark_tree`): each row's draft
+probability is its confidence, and none draws children, so a sampled row draws
+from the target's distribution and its lane keeps a proposal where it is that
+draw. A host chain takes the chain's place: the tokens a grammar or a thinking
+end forces, or a prompt-lookup chain where its chances promise more tokens
+than DSpark's last tree's. A cycle verifies at most its anchor and the five
+proposals, the rows the selector lays out as for a DFlash2 draft; the target
+gathers them into lanes of the step's lane cap of rows each
+(`LatentAttention::addLaneRows`), and its attention skips a lane's rows past
+its count (`LatentAttention::SplitKeys::limits`), which route no expert. A lane's state is DFlash2's:
+DSpark's three rings in the first 128 slots of their layers' ring keys, and
+the context window of its 4-bit context rows, which a cached state keeps and a
+restore computes the rings from. Its 8 GB stay resident beside the target and
+leave the target's experts that much less memory: on a 48 GB M4 Pro they got
+17.5 GiB instead of 25.5 GiB, and greedy prose of 128 tokens decoded at 11.6
+tokens per second over five runs (10.96 to 12.32) against 10.8 without DSpark
+(10.66 to 10.84), the budget verifying about 1.5 proposals a cycle and the
+target accepting 68-80% of them; with a decode step's load split around its
+resident experts' passes and its experts' repack writing whole tiles
+([Streamed experts](server.md#streamed-experts)), 13.15 (12.67 to 13.47) against 10.8.
+Its own work takes about 10 ms of a cycle. Its cycles' verify budget starts
+from a prior of its own (`VerifyBudget::kDSparkPrior`, slope 0.82, its
+proposals' intercepts 0 to 0.4), the fit of its labels, as the budget's prior
+from Qwen's DFlash2 drafts underrates its later proposals by 0.6 to 1.2 in
+logit until its own labels outweigh it.
+
 ## Loop adapters
 
 `--loop-adapter FOLDER` runs a looped Qwen4-35B-A3B, whose middle layers (12 to 27)
@@ -619,6 +672,12 @@ Splash reads reasoning and tool calls in the format of the model's family:
 - Mistral 5: the model opens its reasoning itself, `[THINK]` to `[/THINK]`; after the
   text come the calls, `[TOOL_CALLS]NAME[ARGS]{...}`, which nothing closes. A call may
   end the reasoning it opens in. `</s>` stops.
+- DeepSeek-V4.1-Flash: the generation prompt opens the think block where the
+  request thinks and closes it where it does not; calls are DSML, one block
+  after the text, `<｜DSML｜ calls>`, an `<｜DSML｜ invoke name="NAME">` for each
+  call and a `<｜DSML｜ parameter name="K" string="true">V</｜DSML｜ parameter>`
+  for each argument, whose `string` says whether the value is text or JSON;
+  `<｜end▁of▁sentence｜>` stops.
 
 A reply's reasoning after text stays in its place in Messages and Responses, and
 joins the rest in Chat's `reasoning_content`.
@@ -628,6 +687,14 @@ special token after which prompt tokenization reuses a cached prompt's tokens,
 `<|im_end|>`, `<|assistant|>`, `<|end_message|>`, `<|eot|>` or `</s>`. Startup checks
 that the tokenizer encodes each as the format has it, and that it can keep its
 added tokens out of a request's text.
+
+DeepSeek's template also refuses its image placeholder in any message's text,
+`<｜deepseek_image｜>`, which startup requires the tokenizer to add, as DeepSeek's
+GGUF does: a request's text never spells an added token to the template, so a
+page, file or tool result that quotes the placeholder renders as its characters.
+DSML names the separator, `::`, before which the template reads a name's
+namespace and which it refuses in a name more than once: a tool whose name holds
+it twice returns 400, and a history call of such a name stays text.
 
 The templates of Flint, Inkling 2 and Muse Glimmer render as shipped. Muse
 Glimmer's always writes a system message, with the request's own system text, its

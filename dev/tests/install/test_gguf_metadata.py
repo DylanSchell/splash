@@ -17,6 +17,7 @@ from dev.tests.install import (
     test_gguf_flint,
     test_gguf_inkling2,
     test_gguf_muse_glimmer,
+    test_gguf_deepseek41,
     test_gguf_muse_glimmer_vision,
     test_gguf_nemochonk,
 )
@@ -495,6 +496,7 @@ class GgufMetadataTests(unittest.TestCase):
             (muse.header_values(), muse_vision.metadata(), muse_vision.tensors()),
             (muse.changed("tokenizer.ggml.pre", "llama4"),),
             (test_gguf_nemochonk.header_values(),),
+            (test_gguf_deepseek41.header_values(),),
         )
         for key, known in (
             ("general.architecture", gguf.ARCHITECTURES),
@@ -513,7 +515,7 @@ class GgufMetadataTests(unittest.TestCase):
             (gguf.ADAPTER[:8], derived.hexdigest()),
             (
                 "5a8c1411",
-                "dd100cfd39ca63d73e09c43531393ad743f3c81d69fc969223c52be086f1b77a",
+                "9ee602527973bbedd5195a2286f91af36744f39ef81500c0bec3a17362d2307d",
             ),
         )
 
@@ -594,6 +596,27 @@ class GgufMetadataTests(unittest.TestCase):
         fake.publish(MOE.draft_repo, DRAFT_COMMIT, lambda p: draft_dir(p, MOE))
         return fake
 
+    def qwen4exp_repository(self, repo, family):
+        """A GGUF of family's in repo on a FakeHub, of a real file's tensors, with the
+        family's draft."""
+
+        def build(root):
+            root.mkdir(parents=True)
+            write_target(
+                root / "model-Q2_0.gguf",
+                fixture(native=True, family=family),
+                tensor_table(family),
+            )
+
+        fake = FakeHub(self, self.root / "hub")
+        fake.publish(repo, "a" * 40, build)
+        fake.publish(
+            family.draft_repo,
+            DRAFT_COMMIT,
+            lambda root: draft_dir(root, family),
+        )
+        return fake
+
     @staticmethod
     def prepare(chosen):
         with (
@@ -660,6 +683,44 @@ class GgufMetadataTests(unittest.TestCase):
         self.assertIs(assembly.verify(chosen.link)["quantizable_weights"], False)
         self.assertEqual(fake.downloads, [])
         self.assertIn("is already installed", self.prepare(chosen))
+
+    def test_a_family_without_a_released_draft_installs_without_one(self):
+        repo = "someone/Flash-Next-GGUF"
+        fake = self.qwen4exp_repository(repo, FLASH_NEXT)
+        unreleased = dataclasses.replace(FLASH_NEXT, draft_repo=None)
+        chosen = selection(self.root, repo + ":Q2_0")
+        with mock.patch.object(families, "FAMILIES", (unreleased,)):
+            self.prepare(chosen)
+        self.assertIn(f"{repo}/model-Q2_0.gguf", fake.downloads)
+        record = assembly.verify(chosen.link, full=True)
+        self.assertEqual(
+            record["sources"]["draft"], {"repo": models.NO_DRAFT, "revision": None}
+        )
+        self.assertFalse((chosen.link / "draft").exists())
+
+    def test_a_gguf_splash_cannot_serve_is_refused_before_its_projector(self):
+        # Another architecture, with a projector Splash would not take either.
+        fake = FakeHub(self, self.root / "hub")
+
+        def build(root):
+            root.mkdir(parents=True)
+            write_gguf(root / "model-Q4_K_M.gguf", {"general.architecture": "gemma3"})
+            projector = vision_fixture() | {"clip.projector_type": "gemma3"}
+            write_gguf(
+                root / "mmproj-F16.gguf",
+                projector,
+                [("v.patch_embd.weight", GGML["F16"])],
+            )
+
+        fake.publish("someone/gemma-GGUF", "a" * 40, build)
+        with self.assertRaisesRegex(
+            models.ModelError, "unsupported GGUF model architecture: gemma3"
+        ):
+            self.prepare(
+                selection(self.root, "someone/gemma-GGUF:Q4_K_M", language_only=False)
+            )
+        self.assertEqual(fake.range_reads, ["someone/gemma-GGUF/model-Q4_K_M.gguf"])
+        self.assertEqual(fake.downloads, [])
 
     def test_a_header_splash_refuses_is_refused_before_any_download(self):
         # An F32 projection is a type the planes do not load.

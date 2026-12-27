@@ -204,9 +204,9 @@ def stand_in_video(videos, size=(64, 36)):
         if path not in videos:
             raise APIError(400, "video could not be decoded: it holds no video track")
         indices = choose(*videos[path], frame_times(*videos[path], seconds))
-        for position, index in enumerate(indices):
+        for index in indices:
             rgb = bytearray([index % 256]) * (size[0] * size[1] * 3)
-            take(position, size[1], size[0], rgb)
+            take(size[1], size[0], rgb)
         return indices
 
     with (

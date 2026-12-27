@@ -10,6 +10,7 @@ import zlib
 from array import array
 from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
 from functools import partial
 from types import SimpleNamespace
 from unittest import mock

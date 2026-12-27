@@ -255,7 +255,8 @@ public:
     const auto submit = [&] {
       static_cast<void>(backend_.submitCommandAsync(std::exchange(graph, {}).command()).wait());
     };
-    vision_->encode(graph, placed.grid, pixels, embeddings, [&](uint32_t block, const MetalBuffer &hidden) {
+    vision_->encode(graph, placed.grid, pixels, embeddings, {0, layout_.depth},
+                    [&](uint32_t block, const MetalBuffer &hidden) {
       const size_t index = std::ranges::find(kMergerBlocks, block) - kMergerBlocks.begin();
       if (index < merged.size()) mergers_->addUp(graph, index, hidden, normalized, merged[index] = allocate(), count);
       submit();

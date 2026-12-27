@@ -56,6 +56,11 @@ What a request sends is text to the model, never one of its control tokens: a
 definition reaches the model as those characters. A reply is read the same way:
 only a tag's own token ends the reasoning or opens a call, not text that spells
 it. A U+0000 or lone surrogate in a request becomes U+FFFD.
+A history tool call whose `arguments` are not a JSON object, such as one the
+output limit cut, is kept as text, so the conversation continues, and so is one whose
+name the chat template refuses, as DeepSeek's refuses a name that holds `::` more than
+once: a model that calls tools freely may call one by any name, and the call returns
+as written.
 
 ### Chat Completions
 
@@ -462,10 +467,15 @@ formats](models.md#chat-formats). Besides:
   it in `reasoning_content`, Responses in a `reasoning` item and Messages in a
   `thinking` block after the call's. In the other formats a call inside the
   reasoning is reasoning.
+- DeepSeek's block of calls, `<｜DSML｜ calls>` to `</｜DSML｜ calls>`, is dropped
+  from the content with the blank line its template sets before it, and a value
+  marked `string="false"` reads as the JSON it spells where its schema gives it
+  no type (a declared type decides as for any family).
 
 `dev/tests/server/test_tool_call_reading.py` holds model outputs with the calls
 and content they read as, `dev/tests/server/test_chat_formats.py` Flint's,
-Inkling 2's and Muse Glimmer's, and `dev/tests/server/test_nemochonk.py` Mistral 5's.
+Inkling 2's and Muse Glimmer's, `dev/tests/server/test_nemochonk.py` Mistral 5's, and
+`dev/tests/server/test_deepseek_format.py` DeepSeek's.
 
 ## Structured output
 

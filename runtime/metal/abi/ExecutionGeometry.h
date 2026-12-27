@@ -48,11 +48,14 @@
 #define SPLASH_RMS_EPSILON 1e-6
 #define SPLASH_RMS_EPSILON_E5 1e-5
 #define SPLASH_RMS_EPSILON_E8 1e-8
+// DeepSeek-V4.1-Flash's norms take its own epsilon.
+#define SPLASH_RMS_EPSILON_E20 1e-20
 // X(epsilon, kernel Epsilon type (kernels/common/rms_inverse.h), kernel name suffix).
 #define SPLASH_RMS_EPSILONS(X)                                                 \
   X(SPLASH_RMS_EPSILON, RmsEpsilon, )                                          \
   X(SPLASH_RMS_EPSILON_E5, RmsEpsilonE5, _e5)                                  \
-  X(SPLASH_RMS_EPSILON_E8, RmsEpsilonE8, _e8)
+  X(SPLASH_RMS_EPSILON_E8, RmsEpsilonE8, _e8)                                  \
+  X(SPLASH_RMS_EPSILON_E20, RmsEpsilonE20, _e20)
 // Norms within these bounds run norm_rms_staged, which holds a row in threadgroup memory.
 #define SPLASH_STAGED_NORM_WIDTH 2048u
 #define SPLASH_STAGED_NORM_ROWS 64u

@@ -196,13 +196,14 @@ void addExperts(metal::CommandGraph &graph, const MoeBuffers &buffers, const Blo
   const MoeGgufGateUpParams gateUpParams{hidden, intermediate, shape.experts, gate.routed.formatId,
                                          gate.shared.formatId, up.routed.formatId, up.shared.formatId,
                                          floorSlots, chunkSlots, range, plan.readsInPlace() ? plan.rows() : 0,
-                                         shape.routesPerToken()};
+                                         shape.routesPerToken(), weights.chunks.slotBytes()};
   // An ungated block's, instead.
   const MoeGgufUpParams upParams{{hidden, intermediate, shape.experts, up.routed.formatId, up.routed.formatId,
-                                  floorSlots, chunkSlots, range},
+                                  floorSlots, chunkSlots, range, weights.chunks.slotBytes()},
                                  shape.routesPerToken()};
   const MoeGgufExpertParams downParams{intermediate, hidden, shape.experts, down.routed.formatId,
-                                       down.shared.formatId, floorSlots, chunkSlots, range};
+                                       down.shared.formatId, floorSlots, chunkSlots, range,
+                                       weights.chunks.slotBytes()};
   const std::array<uint32_t, 4> gateUpFormats =
       passFormats<4>({gate.routed.formatId, gate.shared.formatId, up.routed.formatId, up.shared.formatId});
   const std::array<uint32_t, 2> downFormats = passFormats<2>({down.routed.formatId, down.shared.formatId});
@@ -487,9 +488,12 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   const uint32_t lanes = group.lanes;
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
+  // A decode step's selection of a streamed block takes its prior for the experts it holds; a prompt chunk's
+  // stays exact.
+  const MoeRoutePrior prior = lanes && weights.stream ? weights.routePrior : MoeRoutePrior{};
   MoE::addRoutes(graph, routerInput, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().router);
+                 plan.configuration().router, prior, weights.slotTable);
   // The grouping writes the passes' grids too, of live tiles alone: threadgroups that return at once still cost time.
   // It puts a streamed block's absent experts last and copies the slot table into expertSlots.
   metal::BufferList grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes,
@@ -567,12 +571,24 @@ void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &co
 void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input, const QuantizedSegment &router,
                     const QuantizedSegment &sharedScalarGate, const metal::MetalBuffer &selectionBias,
                     const metal::MetalBuffer &scores, const metal::MetalBuffer &selected,
-                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan) {
+                    const metal::MetalBuffer &routingWeights, uint32_t rows, MoeShape shape, FloatPlan routerPlan,
+                    MoeRoutePrior prior, const metal::MetalBuffer &slotTable) {
   // The select kernel of this width reads the fp32 scores in rows of as many expert slots.
   const uint32_t width = shape.routerWidth();
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerPlan);
   const MoeRouteParams route{rows, shape.routerInputs(), shape.experts, shape.expertsPerToken};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);
+  if (prior.active()) {
+    // A prior selection (moe_route_select_*_prior) reads the slot table.
+    if (!shape.selectionBias) throw std::invalid_argument("a MoE routing prior needs a biased selection");
+    if (!(prior.prior < 1.0f) || prior.protectedRanks >= shape.expertsPerToken)
+      throw std::invalid_argument("a MoE routing prior is below 1 and protects fewer ranks than the routing takes");
+    requireBytes(slotTable, uint64_t{shape.experts} * sizeof(uint32_t), "MoE prior slot table");
+    graph.add(select + "_prior", {scores, selectionBias, slotTable, selected, routingWeights},
+              MoePriorRouteParams{{route, shape.routedScale}, prior.prior, prior.protectedRanks},
+              {rows, 1, 1}, {width, 1, 1});
+    return;
+  }
   if (shape.selectionBias) {
     graph.add(select, {scores, selectionBias, selected, routingWeights}, MoeBiasedRouteParams{route, shape.routedScale},
               {rows, 1, 1}, {width, 1, 1});
@@ -618,6 +634,13 @@ void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &st
         throw std::invalid_argument("Trellis load does not match the expert slots");
     }
   }
+  // Uniform slots: every plane of a slot lies slotBytes after the last's.
+  if (chunks.slotBytes_)
+    for (const MoeExpertLoadProjection &p : params.projections)
+      for (const uint64_t bytes : p.slot_bytes)
+        if (bytes != chunks.slotBytes_)
+          throw std::invalid_argument("a MoE expert load writes slots of " + std::to_string(bytes) +
+                                      " bytes, its chunks' are " + std::to_string(chunks.slotBytes_));
   MoeExpertLoadParams load = params;
   load.floor_slots = chunks.floorSlots();
   load.chunk_slots = chunks.chunkSlots();
@@ -629,7 +652,10 @@ void MoE::addExpertLoad(metal::CommandGraph &graph, const metal::MetalBuffer &st
 
 ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t floorSlots, uint32_t chunkSlots,
                               uint32_t slots, const QuantizedSegment &gate, const QuantizedSegment &up,
-                              const QuantizedSegment &down, uint32_t guests) {
+                              const QuantizedSegment &down, uint64_t slotBytes, uint32_t guests) {
+  if (slotBytes > UINT32_MAX || (slotBytes && (gate.isTrellis() || up.isTrellis() || down.isTrellis())))
+    throw std::invalid_argument("MoE expert slots of " + std::to_string(slotBytes) +
+                                " bytes take GGUF planes of at most 4 GiB a slot");
   const uint64_t all = planes.size() / MOE_EXPERT_CHUNK_ADDRESSES,
                  guestChunks = guests && chunkSlots ? (uint64_t{guests} + chunkSlots - 1) / chunkSlots : 0;
   static_assert((MOE_EXPERT_MAX_CHUNKS + kMostGuestChunks) * MOE_EXPERT_CHUNK_ADDRESSES * sizeof(uint64_t) <=
@@ -689,8 +715,11 @@ ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t f
            {std::tuple{0u, groups, format.plane0_bytes, "plane0"},
             std::tuple{1u, groups, format.plane1_bytes, "plane1"}, std::tuple{2u, units, format.meta_bytes, "meta"}}) {
         const metal::MetalBuffer &view = planes[chunk * MOE_EXPERT_CHUNK_ADDRESSES + z * 3 + plane];
+        // Rows in order, or the last slot's planes slotBytes apart.
         const uint64_t bytes =
-            chunkHeld && unitBytes ? (quant_tile_index(chunkHeld * rows - 1, blocks - 1, blocks) + 1) * unitBytes : 0;
+            !chunkHeld || !unitBytes ? 0
+            : slotBytes ? (chunkHeld - 1) * slotBytes + (quant_tile_index(rows - 1, blocks - 1, blocks) + 1) * unitBytes
+                        : (quant_tile_index(chunkHeld * rows - 1, blocks - 1, blocks) + 1) * unitBytes;
         if (!view || view.sizeBytes() < bytes)
           throw std::invalid_argument(std::string("MoE expert ") + name + " chunk " + std::to_string(chunk) + " " +
                                       what + (view.sizeBytes() < bytes ? " buffer holds " +
@@ -717,6 +746,7 @@ ExpertChunks ExpertChunks::of(std::vector<metal::MetalBuffer> planes, uint32_t f
   chunks.floorSlots_ = floorSlots;
   chunks.chunkSlots_ = chunkSlots;
   chunks.slots_ = slots;
+  chunks.slotBytes_ = static_cast<uint32_t>(slotBytes);
   chunks.routed_ = {routedOf(gate), routedOf(up), routedOf(down)};
   return chunks;
 }

@@ -27,7 +27,17 @@ inline void moe_live_rows(uint rows, Run run) {
 // The shared slice `id` names, slices taking the ids from `first` on; a routed id wraps past every slice.
 inline uint moe_shared_slice(uint id, uint first) { return id - first; }
 
-// One tile's weights of an expert; w1 is the meta plane for formats without a second plane, as the host binds it.
+// A GGUF expert pass's weights for one tile (ops/MoE.cpp, metal/abi/MoE.h):
+// routed expert e's planes start at row local * output_size of projection
+// z's regions in the chunk that holds slot slots[e] (moe_expert_chunk),
+// slots being the block's slot table and local the slot's place in its
+// chunk, or, with slot_bytes, local * slot_bytes bytes into them (a store's
+// uniform slots, which keep an expert's planes together in its slot); the
+// Shared slices of the shared expert (ids `experts` on) have a
+// segment of their own, possibly in another format, slice s's planes from
+// tile s * output_size / QUANT_TILE_ROWS (metal/abi/QuantFormat.h) on, and
+// never read the slot table. w1 is the meta plane for formats without a
+// second plane, as the host binds and addresses it.
 struct MoeGgufSegment {
   device uchar *w0;
   device uchar *w1;
@@ -43,10 +53,10 @@ inline MoeGgufSegment moe_gguf_planes(constant QuantFormat &f, uint format, devi
 }
 template <uint Shared>
 inline MoeGgufSegment moe_gguf_segment(uint expert, uint experts, uint input_size, uint output_size,
-                                       uint routed_format, uint shared_format, device const uint *slots,
-                                       constant ulong *chunks, uint floor_slots, uint chunk_slots, uint projection,
-                                       device uchar *shared_w0, device uchar *shared_w1,
-                                       device uchar *shared_meta) {
+                                       uint routed_format, uint shared_format, uint slot_bytes,
+                                       device const uint *slots, constant ulong *chunks, uint floor_slots,
+                                       uint chunk_slots, uint projection, device uchar *shared_w0,
+                                       device uchar *shared_w1, device uchar *shared_meta) {
   const uint slice = moe_shared_slice(expert, experts);
   if (slice < Shared) {
     constant QuantFormat &f = kQuantFormats[shared_format];
@@ -55,6 +65,10 @@ inline MoeGgufSegment moe_gguf_segment(uint expert, uint experts, uint input_siz
   }
   constant QuantFormat &f = kQuantFormats[routed_format];
   const MoeExpertChunk c = moe_expert_chunk(chunks, floor_slots, chunk_slots, slots[expert], projection);
+  if (slot_bytes) {
+    const ulong at = ulong(c.local) * slot_bytes;
+    return {c.w0 + at, c.w1 + at, c.meta + at, routed_format};
+  }
   return moe_gguf_planes(f, routed_format, c.w0, c.w1, c.meta, ulong(c.local) * output_size, input_size / 32);
 }
 
@@ -65,11 +79,11 @@ inline MoeGgufSegment moe_gate_up_segment(bool up, uint expert, constant MoeGguf
                                           device uchar *usw1, device uchar *usmeta) {
   if (up)
     return moe_gguf_segment<Shared>(expert, p.experts, p.input_size, p.output_size, p.up_routed_format,
-                                    p.up_shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 1, usw0, usw1,
-                                    usmeta);
+                                    p.up_shared_format, p.routed_slot_bytes, slots, chunks, p.floor_slots,
+                                    p.chunk_slots, 1, usw0, usw1, usmeta);
   return moe_gguf_segment<Shared>(expert, p.experts, p.input_size, p.output_size, p.gate_routed_format,
-                                  p.gate_shared_format, slots, chunks, p.floor_slots, p.chunk_slots, 0, gsw0, gsw1,
-                                  gsmeta);
+                                  p.gate_shared_format, p.routed_slot_bytes, slots, chunks, p.floor_slots,
+                                  p.chunk_slots, 0, gsw0, gsw1, gsmeta);
 }
 
 // The scale of projection 0 (gate), 1 (up) or 2 (down) of a routed expert, `scales` being [3][experts]; 1 for a shared

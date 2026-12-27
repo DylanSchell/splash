@@ -33,6 +33,73 @@ enum class DraftReads : uint8_t { LayerOutputs, LayerInputs, MixerInputs, NextMi
 }
 
 // The first 148,288 tokens (English, code, Chinese) and the last 320 (chat, tools, thinking).
+// DeepSeek-V4.1's dimensions beyond the blocks the Qwen targets share
+// (model/DeepSeek41.hpp), all zero for the Qwen families. Its layers attend
+// through latents: queries from a low-rank latent of queryRank values, one
+// latent per token that is its key and its value, and an output of
+// outputGroups low-rank groups of outputRank values each. Past each layer's
+// window, the layers of compressedLayers (a bit per layer, bit l for layer l)
+// attend groups of compressed latents, of 2 tokens each on pairedLayers and
+// of 1 on the others, which the compressor of the last of compressorLayers at
+// or before the layer makes; the indexer of the last of indexerLayers at or
+// before it selects indexerTopGroups of them, its indexerHeads heads of
+// indexerHeadDimension values each scoring every group, and from
+// candidateLayer on only among the candidateTopBlocks blocks of
+// candidateBlockGroups groups that layer's scores rank highest. An Engram
+// feeds each of engramLayers from a table of its own, engramHeads rows of
+// engramHeadDimension values for each n-gram of 2 to engramNgram tokens. The
+// residual is manifold hyper-connected (ops/ManifoldHyperConnection.hpp),
+// its mixes balanced by sinkhornIterations; its norms take normEpsilon, its
+// SwiGLUs clamp at swigluLimit, its routers scale their weights by
+// routeScale, and its RoPE stretches by YaRN (RopeScaling's values, always
+// on) beside its compressed latents' own base.
+struct DeepSeek41Dimensions final {
+  uint32_t queryRank = 0;
+  uint32_t outputRank = 0;
+  uint32_t outputGroups = 0;
+  uint64_t compressedLayers = 0;
+  uint64_t pairedLayers = 0;
+  uint64_t compressorLayers = 0;
+  uint64_t indexerLayers = 0;
+  uint32_t indexerHeads = 0;
+  uint32_t indexerHeadDimension = 0;
+  uint32_t indexerTopGroups = 0;
+  uint32_t candidateLayer = 0;
+  uint32_t candidateBlockGroups = 0;
+  uint32_t candidateTopBlocks = 0;
+  uint64_t engramLayers = 0;
+  uint32_t engramHeads = 0;
+  uint32_t engramHeadDimension = 0;
+  uint32_t engramNgram = 0;
+  uint32_t engramPadToken = 0;
+  uint32_t sinkhornIterations = 0;
+  float hcEpsilon = 0.0F;
+  float normEpsilon = 0.0F;
+  float swigluLimit = 0.0F;
+  float routeScale = 0.0F;
+  float compressRopeTheta = 0.0F;
+  float yarnFactor = 0.0F;
+  uint32_t yarnOriginalContextTokens = 0;
+  float yarnBetaFast = 0.0F;
+  float yarnBetaSlow = 0.0F;
+
+  // Whether a target is DeepSeek-V4.1's.
+  [[nodiscard]] constexpr bool present() const noexcept { return queryRank != 0; }
+  [[nodiscard]] static constexpr bool has(uint64_t layers, uint32_t layer) noexcept {
+    return layer < 64 && (layers >> layer & 1);
+  }
+  // The width of the values its attention's output groups project: a
+  // group's share of the heads' values.
+  [[nodiscard]] constexpr uint32_t groupWidth(uint32_t attentionWidth) const noexcept {
+    return outputGroups ? attentionWidth / outputGroups : 0;
+  }
+  // An Engram's gathered values and its key per stream plus value.
+  [[nodiscard]] constexpr uint32_t engramWidth() const noexcept {
+    return engramNgram ? (engramNgram - 1) * engramHeads * engramHeadDimension : 0;
+  }
+  bool operator==(const DeepSeek41Dimensions &) const = default;
+};
+
 inline constexpr ops::DraftVocabulary kQwenDraftVocabulary{148'288, 248'000};
 // Without the CJK-only tokens, 95,724 to 148,274.
 inline constexpr ops::DraftVocabulary kQwenNarrowDraftVocabulary{95'744, 248'000};
@@ -136,7 +203,10 @@ struct QwenTargetDimensions {
   uint32_t pleHeadsPerNgram = 0;
   uint32_t pleHeadDimension = 0;
   uint32_t pleConvolutionTaps = 0;
-  // Where a start gives no --activations, and whether `auto` stands for the recipe of Int8Activations::EveryStep.
+  DeepSeek41Dimensions deepseek{};
+  // The activations its plans take where a start gives no --activations (ModelDescriptor::activations): auto's,
+  // rounded to int8 where an int8-activation path takes them (ops::Int8Activations), unless the family's default is
+  // bf16 because those paths gain it little.
   ops::Int8Activations activations = ops::Int8Activations::On;
   bool int8EveryStep = false;
   kv::Formats kvFormats = kv::kElementFormats;
@@ -187,6 +257,7 @@ struct QwenTargetDimensions {
             .expertsPerToken = expertsPerToken,
             .expertIntermediateSize = expertIntermediateSize,
             .router = moeRouter,
+            .swigluLimit = deepseek.present() ? deepseek.swigluLimit : 0.0F,
             .sharedSlices = sharedExpertSlices,
             .sharedGate = sharedExpertGate,
             .selectionBias = expertSelectionBias,
@@ -225,8 +296,27 @@ struct QwenTargetDimensions {
     return uint64_t{pleHistory()} * streamWidth() * GdnStateLayout::bfloat16Bytes;
   }
   [[nodiscard]] constexpr uint32_t indexerTokens() const noexcept { return indexerTopBlocks * indexerBlockTokens; }
-  // Per attention layer, the raw bf16 keys of the block a sequence has not completed, all but its
-  // last token's.
+  // DeepSeek-V4.1's KV sources (its compressor layers): the attention
+  // layers of its pages (QwenHybridLayout::kvLayout).
+  [[nodiscard]] constexpr uint32_t deepseekKvSources() const noexcept {
+    return static_cast<uint32_t>(std::popcount(deepseek.compressorLayers));
+  }
+  // A DeepSeek-V4.1 sequence's state beside its pages, a cell's auxiliary
+  // bytes (gdnStateLayout): every layer's ring of its window's latents, bf16,
+  // position p at place p % slidingWindow; then each paired KV source's open
+  // group, the fp32 kv and gate projections of the first token of a group
+  // whose second is to come.
+  [[nodiscard]] constexpr uint64_t deepseekWindowBytes() const noexcept {
+    return uint64_t{layers} * slidingWindow * attentionHeadDimension * GdnStateLayout::bfloat16Bytes;
+  }
+  [[nodiscard]] constexpr uint64_t deepseekOpenGroupBytes() const noexcept {
+    return uint64_t{static_cast<uint32_t>(std::popcount(deepseek.compressorLayers & deepseek.pairedLayers))} * 2 *
+           attentionHeadDimension * sizeof(float);
+  }
+  // The QSA indexer's pending keys in a state cell, after the PLE history:
+  // per attention layer the raw keys (bf16) of the tokens of the block a
+  // sequence has not completed, all but its last, which no page holds
+  // (kv::Layout::indexDimension).
   [[nodiscard]] constexpr uint64_t indexerPendingBytes() const noexcept {
     return indexerBlockTokens ? uint64_t{attentionLayerCount()} * (indexerBlockTokens - 1) * indexerHeadDimension *
                                     GdnStateLayout::bfloat16Bytes
@@ -255,8 +345,20 @@ struct QwenHybridLayout : QwenTargetDimensions {
   [[nodiscard]] constexpr uint32_t draftLayers() const noexcept { return layers; }
   [[nodiscard]] constexpr std::optional<uint32_t> draftLayer(uint32_t id) const noexcept { return id; }
 
-  // A sliding layer reads slidingWindow - 1 keys before its row's.
+  // The KV pages, which also hold a QSA indexer's pooled keys; a QSA target's
+  // attention reads the blocks its indexer selects, in the value order that
+  // reader takes. A sliding layer reads the slidingWindow - 1 keys before its
+  // row's. DeepSeek-V4.1's hold each KV source's compressed groups instead: a
+  // group's latent as the key of the place of the position that completes
+  // it, its index key in that place's value, token-major, in BF16, which
+  // holds their FP4 values exactly (fixedKvFormat).
   [[nodiscard]] constexpr kv::Layout kvLayout() const noexcept {
+    if (deepseek.present())
+      return {.attentionLayers = deepseekKvSources(),
+              .kvHeads = 1,
+              .headDimension = attentionHeadDimension,
+              .format = kv::Format::BFloat16,
+              .valuesTokenMajor = true};
     const kv::Reads reads = !hasIndexer()             ? kv::Reads::EveryPage
                             : indexerBlockTokens == 1 ? kv::Reads::SelectedTokens
                                                       : kv::Reads::SelectedBlocks;
@@ -270,8 +372,11 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .reads = reads,
             .indexTokens = hasIndexer() ? indexerBlockTokens : kv::Layout{}.indexTokens};
   }
-  // The auxiliary bytes hold the PLE history, then the indexer's pending keys.
+  // The GDN layers' state and, after it in a cell, a PLE convolution's
+  // history and the QSA indexer's pending keys; DeepSeek-V4.1's windows and
+  // open groups alone.
   [[nodiscard]] constexpr GdnStateLayout gdnStateLayout() const noexcept {
+    if (deepseek.present()) return {.auxiliaryBytes = deepseekWindowBytes() + deepseekOpenGroupBytes()};
     return {.layers = gdnLayerCount(),
             .convolutionHistory = gdnLayerCount() ? kGdnConvolutionTaps - 1 : 0,
             .convolutionChannels = convolutionDimension,
@@ -282,6 +387,9 @@ struct QwenHybridLayout : QwenTargetDimensions {
             .tapeLayerBytes = gdn_tape_layer_bytes(
                 convolutionDimension, (gdnKeyHeads + gdnValueHeads) * gdnHeadDimension, gdnValueHeads)};
   }
+  // Whether its KV pages take the format kvLayout gives them rather than the
+  // runtime's (--kv-format): DeepSeek-V4.1's BF16.
+  [[nodiscard]] constexpr bool fixedKvFormat() const noexcept { return deepseek.present(); }
   bool operator==(const QwenHybridLayout &) const = default;
 };
 

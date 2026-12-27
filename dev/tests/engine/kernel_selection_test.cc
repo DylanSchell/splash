@@ -739,8 +739,10 @@ void chainedMoeSteps() {
           for (uint32_t rows = 1; rows <= 2 * most; ++rows) {
             const MoeConfig c = plans.moe(shape, QuantizedSegment::kFloat32, rows, step).configuration();
             const bool chains =
-                shape.gated() && rows <= most && (family >= 10 || (step == StepKind::Decode &&
-                                                  (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
+                shape.gated() && rows <= most &&
+                shape.hiddenSize / GGUF_TILE_COLUMNS <= MOE_CHAINED_MAX_DOWN_COLUMNS &&
+                (family >= 10 || (step == StepKind::Decode &&
+                                  (c.expertTile == MoeExpertTile::M32 || rows <= 32)));
             test::require(c.partedDown == (!shape.gated() && family >= 10 && rows >= moe.partedDownFromRows &&
                                            rows <= MOE_PARTED_DOWN_ROWS),
                           name + ": a down pass of " + std::to_string(rows) + " rows is " +
@@ -1023,6 +1025,15 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
       Group &verify = own ? golden.group(name, "attention-verify", group) : sharedVerify;
       Group &verifyWide = own ? golden.group(name, "attention-verify-wide", group) : sharedVerifyWide;
       Group &workspace = own ? golden.group(name, "attention-workspace", group) : sharedWorkspace;
+      // A layout of no paged attention (DeepSeek-V4.1's latent attention)
+      // projects its queries and keys with its own kernels, so no q/k norms
+      // of PagedAttention's are looked up for it.
+      bool paged = true;
+      try {
+        (void)chunkPlan(plans, 64, 0, family.attentionQueryHeads, layout, variants.front());
+      } catch (const std::invalid_argument &) {
+        paged = false;
+      }
       for (const AttentionVariant &v : variants) {
         const std::string variant =
             fmt + (v.rotated ? " rope" : " nope") + " window " + std::to_string(v.windowTokens);
@@ -1049,7 +1060,7 @@ void attentionPlans(Golden &golden, const std::string &name, const ExecutionPlan
             }
         // The q/k norms of each type the family's loaders store (test::familyNorms).
         const auto ofFamily = [&](const auto &other) { return std::string_view(other.family) == f; };
-        if (library)
+        if (library && paged)
           for (const bool float32 : test::normsOfFamilies(ofFamily))
             library->queryKeyNorms(name + " " + f + " " + variant + (float32 ? " f32" : " bf16") + " norms",
                                    family.attentionQueryHeads, layout, v, float32, family.rmsEpsilon);
@@ -1388,24 +1399,25 @@ void warmupCovers(const std::string &name, const ExecutionPlans &plans, std::vec
       for (const AttentionVariant &v : attentionVariants(family)) {
         const std::string what = "attention " + f + " " + std::string(facts.name) + " window " +
                                  std::to_string(v.windowTokens) + (v.rotated ? " rope" : " nope");
-        const auto planned = [&](uint32_t rows, uint32_t history) {
-          return chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
-        };
         check(what, kAttentionHistories,
               [&](uint32_t rows, uint32_t history) {
-                const AttentionPlan plan = planned(rows, history);
-                return plan.splitPipeline(plan.dispatches().front());
+                return attempt([&] {
+                  const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
+                  return plan.splitPipeline(plan.dispatches().front());
+                });
               },
               family.nativeContextTokens);
         // A chunk in parts reduces only several splits. A pair of rows' names the four rows' kernel too.
         check(
             what + " reduce", kAttentionHistories,
             [&](uint32_t rows, uint32_t history) {
-              const AttentionPlan plan = planned(rows, history);
-              std::string reduce =
-                  plan.chunk && plan.sequences()[0].splits == 1 ? "" : plan.reducePipeline(plan.dispatches().front());
-              if (const size_t pairs = reduce.find("_pairs"); pairs != std::string::npos) reduce.erase(pairs, 6);
-              return reduce;
+              return attempt([&] {
+                const AttentionPlan plan = chunkPlan(plans, rows, history, family.attentionQueryHeads, layout, v);
+                std::string reduce =
+                    plan.chunk && plan.sequences()[0].splits == 1 ? "" : plan.reducePipeline(plan.dispatches().front());
+                if (const size_t pairs = reduce.find("_pairs"); pairs != std::string::npos) reduce.erase(pairs, 6);
+                return reduce;
+              });
             },
             family.nativeContextTokens);
       }

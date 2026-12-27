@@ -155,7 +155,7 @@ network access.
 | `--mmproj` | None | A local GGUF's vision projector; needs `--model-dir`. |
 | `--lora` | None | A folder with a PEFT LoRA adapter to apply to the model. See [LoRA adapters](models.md#lora-adapters). |
 | `--revision` | Default branch | The model's branch, tag or commit; a full commit stays fixed. See [revisions](#revisions). |
-| `--draft-model` | The family's own DFlash2 draft | Another draft, a repository or a local folder. See [drafts](models.md#drafts). |
+| `--draft-model` | The family's own DFlash2 draft; DeepSeek-V4.1-Flash's DSpark drafter; none for a family without one | Another draft, a repository or a local folder; DeepSeek-V4.1-Flash's DSpark GGUF; or `none` to decode without a draft. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft's default branch | The draft's branch, tag or commit; a full commit stays fixed. |
 | `--language-only` | Off | Serve text only, without loading the vision tower; images and PDFs are refused. Leaves more memory for context. |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does. In a source checkout the build then uses only installed packages and the wheel folders in `PIP_FIND_LINKS`, and ignores other pip settings. |
@@ -176,6 +176,8 @@ network access.
 | `--num-experts` | The model's | MoE targets: the routed experts each token uses, in place of the model's configuration, e.g. `16`; a positive count up to the model's routed experts, which a pruned release states. Above its trained top-k is allowed but changes answers; a routing scale of a trained top-k's own (Inkling-2-Mini's 8) accepts only that count; the target's draft is not MoE and keeps its own. |
 | `--expert-memory` | Auto | MoE models: memory for the experts, e.g. `16G`; the others are read from the SSD when a token needs them. `off` loads them all; auto loads them all where they fit. See [streamed experts](#streamed-experts). |
 | `--expert-file-cache` | `off` | `on` lets macOS keep streamed experts it read in its file cache, outside `--max-memory`. Try it where the experts in use are many more than `--expert-memory` holds. See [streamed experts](#streamed-experts). |
+| `--route-prior` | `0` | MoE targets whose routed experts stream and whose router is biased (DeepSeek-V4.1): what each generated token's routing adds to the score of every expert the store holds, below 1, so that close choices take an expert in memory instead of reading one from the SSD; the weights stay the experts' own, and prompts route exactly. See [streamed experts](#streamed-experts). |
+| `--route-protect` | `0` | The highest-scoring experts of each token, this many, that `--route-prior` leaves as exact routing picks them. |
 | `--sparse-kv-memory` | Auto | Qwen3.8-Flash-Next and Qwen4-35B-A3B: memory for KV read back from the SSD, e.g. `1200M`. See [KV on the SSD](#kv-on-the-ssd). |
 | `--idle-release` | `10m` | Time without a request before Splash frees the model's memory; the next request loads it again. `off` keeps it. Chats are written to the SSD cache first, the oldest first. A cache too small for all of them keeps the newest; once `--max-cache-disk-writes` is spent, those not yet written are lost. 80,000 tokens take about 0.9 GiB with Qwen4-35B-A3B ([size](#ssd-cache)). |
 | `--max-cache-disk` | `auto` | Size of the SSD cache: `auto` takes a quarter of the free space, at most 32 GiB; a size such as `16G`; `0` turns it off. See [SSD cache](#ssd-cache). |
@@ -798,6 +800,8 @@ empty, `.` or `..` path segments.
 
 Two options set how hard the model reasons where the request does not, or for
 every request:
+
+DeepSeek-V4.1-Flash's template knows `low`, `high` and `max` alone.
 
 - `--default-reasoning-effort` (`SPLASH_DEFAULT_REASONING_EFFORT`) sets the effort
   of Chat and Responses requests that name none. A request's own effort wins.

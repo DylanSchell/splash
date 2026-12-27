@@ -916,6 +916,79 @@ it norms them and leaves out the bf16 ones. A prompt's streams are stored in bf1
 Mistral keeps its own; a decode step keeps fp32, with which it is no slower. Over 52,000
 positions of IQ3_XXS the bf16 did not move the loss by 0.001.
 
+## Latent attention
+
+DeepSeek-V4.1-Flash's layers attend latents (`model/DeepSeek41Target.hpp`,
+`ops::LatentAttention`): a row's 64 query heads share its keys, latents of 512
+values that are their own values too, beside a sink per head. A row's keys
+are the window, the latents of its layer at the last 128 positions, and up to
+512 compressed groups of its KV source that its indexer selects. The KV
+sources are the compressor layers, each of which compresses the projections
+of its rows into groups of one position or, a paired source, of two; the
+layers after one up to the next read its groups. The engine keeps them as
+follows:
+
+- A sequence's pages hold each KV source's groups (`QwenHybridLayout::kvLayout`,
+  a layer of one head of 512 per source): a group's latent as the key at the
+  place of the position that completes it, its index key in that place's
+  value, token-major. They are BF16 whatever `--kv-format` says, which holds
+  their FP4 values exactly (`fixedKvFormat`); half the places of a paired
+  source stay unused.
+- A sequence's state (`gdnStateLayout`: the auxiliary bytes of its state
+  cells, 5 MiB) holds each layer's ring of its window's last 128 latents and
+  each paired source's open group, the fp32 kv and gate projections of a
+  group's first position until its second arrives.
+- A step's rows attend the ring before the step and the step's own latents
+  (`LatentAttention::SplitKeys`), and the groups through the sequence's page
+  table. A prefill stores each source's groups as its rows complete them, of
+  the open group's projections too, and writes the rings and open group after
+  its rows and at each state capture. A decode step stores the groups of all
+  its rows, which the next step's rows overwrite where they were not retained,
+  and leaves the state to its commit, which writes each lane's rings and open
+  groups after its retained rows (the row mask its acceptance wrote, a chain's
+  first rows) from the step's latents and projections.
+- A decode step runs through the target's own layer loop (`addPrefill` with a
+  decode chunk), as main's targets do, over lanes whose rows are chains: each
+  row's path is every earlier row of its lane, which the ring and the open
+  groups assume. Its proposer packs the step's rows on the device
+  (`ops::DraftSelector::addVerifyRows`); the target gathers them into lanes of
+  the step's lane cap of rows each (`deepSeek41LaneStride`,
+  `LatentAttention::addLaneRows`), with their positions and each lane's row
+  count, past which its rows attend nothing and route no expert, and scatters
+  its final norm's rows back for the head. A lane's rows so run alike whether
+  a draft proposed them or not. DSpark's tree is the chain of its proposals
+  (`dspark_tree`), its confidences their draft probabilities, or a host chain
+  in their place: the tokens a grammar or a thinking end forces, or a lookup
+  chain where its chances promise more than DSpark's last tree; without a
+  draft a lane's tree is its anchor and its host chain. Neither draws
+  children, so a sampled row draws from the target's distribution and a lane
+  keeps a proposal where it is that draw.
+- A prefill runs a layer's queries, attention and output projections in tiles
+  of 256 rows, each sequence's rows of a tile through its indexer in pieces
+  whose scores of every group fit 64 MiB. Its indexer layers wait for the
+  host after every 512 rows of a chunk: their scores grow with the context,
+  and a layer's attention of a command's 8192 rows at 60K tokens took 2.5 s
+  on an M4 Pro and past Metal's 5 s bound on a wait while it was hot
+  ([Host steps](#host-steps)). A step of more than 16 rows
+  multiplies each row's 64 heads by its keys, and their weights by the keys'
+  values, in 8x8 simdgroup matrices (`latent_attention_scores_mma`,
+  `latent_attention_values_mma`: bf16 products and fp32 weights summed in
+  fp32), 6.7 times faster at 256 rows than the passes a decode's few rows
+  take, which split their keys into parts instead.
+- The runtime's arenas hold no paged attention's scratch for it
+  (`QwenTargetGeometry::pagedAttention`): the target keeps its own, a
+  prefill chunk's and a decode step's, beside them (`qwenTargetScratchBytes`).
+- The Engram layers' table rows stream from the split GGUF's last part, one
+  table of every Engram layer's heads whose hash the metadata states; each
+  layer's offsets count from its own first row, where the metadata's
+  absolute offsets put its first head
+  ([PLE table streaming](server.md#ple-table-streaming), the same `SparseRowStore`): a
+  prefill hashes its rows' n-grams on the host and stages their rows before
+  its command, and reads the next command's rows ahead while it runs; a
+  decode step hashes them on the GPU from each lane's prior tokens and its
+  gathered rows and stages them in a host step of its command. They never load whole: `--ple-memory off` is
+  refused (`StreamedPart::streamsOnly`).
+
 ## Neural Engine prefill
 
 For a dense target, a prompt's FFN can run on the GPU and the Neural Engine

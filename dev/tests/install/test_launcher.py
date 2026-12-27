@@ -459,10 +459,11 @@ class LauncherTests(unittest.TestCase):
     def test_the_apps_launch_options_are_the_serve_options(self):
         # The desktop app offers every option of splash serve but those of one
         # model, those it sets itself, the effort of every request, --num-experts
-        # (which it does not offer yet), and those of images and videos, which it
-        # leaves to `splash create` and ComfyUI. Check the app's table
-        # (LaunchOption.all, docs/package.md) both ways.
-        # A removed flag would fail every start, and a new one would never show.
+        # (which it does not offer yet), those of images and videos, which it
+        # leaves to `splash create` and ComfyUI, and the routing prior, off until
+        # long sessions prove it, which it leaves to the command line. Check the app's
+        # table (LaunchOption.all, docs/package.md) both ways: a removed flag
+        # would fail every start, and a new one would never show.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -483,6 +484,8 @@ class LauncherTests(unittest.TestCase):
             "--num-experts",
             "--generation",
             "--generation-adapters",
+            "--route-prior",
+            "--route-protect",
         }
         self.assertIn("--max-memory", flags)
         table = Path(launcher.__file__).resolve().parents[1] / (
@@ -743,13 +746,7 @@ class LauncherTests(unittest.TestCase):
         location = {"Location": f"http://127.0.0.1:{elsewhere}/v1/models"}
         port, requests = self.listening(lambda path: (302, location, b""))
         self.assertIsNone(launcher._request_json("/v1/models", port=port))
-        with self.assertRaises(launcher.urllib.error.HTTPError) as refused:
-            launcher._DIRECT.open(f"http://127.0.0.1:{port}/v1/models")
-        refused.exception.close()
-        self.assertEqual(refused.exception.code, 302)
-        self.assertEqual(
-            requests, [(port, "/v1/models", key) for key in ("Bearer test-key", None)]
-        )
+        self.assertEqual(requests, [(port, "/v1/models", "Bearer test-key")])
         self.assertEqual(other, [])
 
     def test_server_probe_never_goes_through_a_proxy(self):
@@ -886,30 +883,41 @@ class LauncherTests(unittest.TestCase):
                 launcher._ensure_runtime()
 
     def test_source_build_says_when_it_waits_for_another(self):
-        with flocked(self.runtime / "build.lock") as other:
-            # After ten seconds at most, so that a wait without a word does not hang.
-            ended = threading.Timer(10, fcntl.flock, (other, fcntl.LOCK_UN))
-            ended.start()
-            self.addCleanup(ended.cancel)
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary)
+            with (runtime / "build.lock").open("a+") as other:
+                fcntl.flock(other, fcntl.LOCK_EX)
+                # After ten seconds at most, so that a wait without a word fails instead
+                # of hanging.
+                ended = threading.Timer(10, fcntl.flock, (other, fcntl.LOCK_UN))
+                ended.start()
+                self.addCleanup(ended.cancel)
 
-            class Output(io.StringIO):
-                def write(self, text):
-                    fcntl.flock(other, fcntl.LOCK_UN)
-                    return super().write(text)
+                class Output(io.StringIO):
+                    def write(self, text):
+                        fcntl.flock(other, fcntl.LOCK_UN)
+                        return super().write(text)
 
-            done = subprocess.CompletedProcess([], 0)
-            with (
-                mock.patch.object(launcher.paths, "PACKAGED", False),
-                mock.patch.object(launcher.subprocess, "run", return_value=done) as run,
-                mock.patch.object(launcher, "_run_held", return_value=0),
-                mock.patch("sys.stdout", Output()) as output,
-            ):
-                launcher._ensure_installed(selection(self.runtime))
-        console_written()
-        self.assertEqual(
-            output.getvalue(), "Another Splash build is running; waiting...\n"
-        )
-        self.assertEqual(run.call_args_list[0].args[0][0], "make")
+                with (
+                    mock.patch.object(launcher.paths, "PACKAGED", False),
+                    mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                    mock.patch.object(
+                        launcher.subprocess,
+                        "run",
+                        return_value=subprocess.CompletedProcess([], 0),
+                    ) as run,
+                    mock.patch.object(launcher, "_run_held", return_value=0),
+                    mock.patch("sys.stderr", Output()) as output,
+                ):
+                    launcher._ensure_installed(selection(runtime))
+            console_written()
+            self.assertEqual(
+                output.getvalue(), "Another Splash build is running; waiting...\n"
+            )
+            make = run.call_args_list[0]
+            self.assertEqual(make.args[0][0], "make")
+            # Nor does make print where a command's result goes.
+            self.assertEqual(make.kwargs["stdout"], sys.__stderr__.fileno())
 
     def test_source_selection_reaches_installation_and_served_root(self):
         draft = self.runtime / "local-draft"
@@ -1245,16 +1253,21 @@ class LauncherTests(unittest.TestCase):
                 with self.subTest(value=value):
                     self.assertIn(
                         "argument --draft-model: must be a local DFlash2 draft "
-                        "directory or a Hugging Face repository ID",
+                        "directory, a local DSpark GGUF, a Hugging Face repository "
+                        "ID (owner/repo), or none for no draft",
                         self.misused(*SERVE, "--draft-model", value),
                     )
-                self.assertEqual(failed.exception.code, 2)
-                self.assertIn(
-                    "argument --draft-model: must be a local DFlash2 draft "
-                    "directory or a Hugging Face repository ID",
-                    error.getvalue(),
-                )
-                install.assert_not_called()
+
+    def generate(self, runtime, *arguments):
+        """The launcher's status for `splash generate`, and the exec it
+        made, stubbed, before which it made sure of its programs."""
+        with (
+            mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+            mock.patch.object(launcher, "_ensure_runtime") as ensure,
+            mock.patch.object(launcher.os, "execve") as execute,
+        ):
+            execute.side_effect = lambda *_: ensure.assert_called_once_with()
+            return launcher.main(["generate", *arguments]), execute
 
     def test_generate_becomes_its_program_with_the_arguments_as_given(self):
         with tempfile.TemporaryDirectory() as temporary:

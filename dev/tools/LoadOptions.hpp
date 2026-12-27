@@ -21,6 +21,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -73,6 +74,25 @@ struct StreamedSettings final {
 // --weights or --ple-file-cache, none of its values.
 [[nodiscard]] inline bool takeLoadOption(std::string_view option, std::string_view value,
                                          model::ModelLoadOptions &options, StreamedSettings *planned = nullptr) {
+  // --route-prior PRIOR and --route-protect RANKS: the expert store's routing
+  // prior, as splash serve's (model::ExpertStoreOptions::routePrior).
+  if (option == "--route-prior") {
+    const std::string text(value);
+    char *end = nullptr;
+    const double prior = std::strtod(text.c_str(), &end);
+    if (text.empty() || end != text.c_str() + text.size() || !(prior >= 0.0 && prior < 1.0))
+      throw std::invalid_argument("--route-prior takes a number in [0, 1)");
+    options.expertRoutePrior.prior = static_cast<float>(prior);
+    return true;
+  }
+  if (option == "--route-protect") {
+    uint32_t ranks = 0;
+    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), ranks);
+    if (error != std::errc{} || end != value.data() + value.size())
+      throw std::invalid_argument("--route-protect takes a nonnegative integer");
+    options.expertRoutePrior.protectedRanks = ranks;
+    return true;
+  }
   if (option == "--weights") {
     if (value != "auto" && value != "original") throw std::invalid_argument("--weights takes original or auto");
     options.weights = value == "auto" ? model::gguf::Float16Weights::Q8_0 : model::gguf::Float16Weights::Published;
@@ -193,12 +213,21 @@ inline void planStreamedParts(metal::MetalBackend &backend, const std::filesyste
   config.weights = options.weights;
   config.verifyRows = options.verifyRows;
   config.lanes = options.lanes;
-  const engine::ModelFiles files = engine::readModelFiles(backend, config, options.readers);
+  const engine::ModelFiles files = engine::readModelFiles(backend, config, options.readers, operators);
   if ((settings.experts.mode != Mode::Auto || !files.weights.expertBytes) &&
       (settings.table.mode != Mode::Auto || !files.weights.tableBytes))
     return;
-  const engine::StreamedMemoryResult planned = engine::planStreamedMemory(
-      engine::streamedMemoryInputs(config, files, backend.capabilities(), operators, 0, options.lanes));
+  engine::StreamedMemoryResult planned = engine::planStreamedMemory(
+      engine::streamedMemoryInputs(config, files, backend.capabilities(), operators, 0, options.lanes, 0));
+  // Shared slot sizes (model::kExpertSharedSlotSizes) where a size per layout does not fit and they do.
+  if (!planned.plan && files.weights.expertSharedMinimumBytes < files.weights.expertMinimumBytes) {
+    engine::StreamedMemoryResult shared = engine::planStreamedMemory(engine::streamedMemoryInputs(
+        config, files, backend.capabilities(), operators, 0, options.lanes, model::kExpertSharedSlotSizes));
+    if (shared.plan) {
+      planned = std::move(shared);
+      options.expertSlotSizes = model::kExpertSharedSlotSizes;
+    }
+  }
   if (!planned.plan)
     throw std::runtime_error("the memory plan cannot hold " + descriptor.name + ": " + planned.error);
   if (settings.experts.mode == Mode::Auto)

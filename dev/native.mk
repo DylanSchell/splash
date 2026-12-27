@@ -78,11 +78,13 @@ $(METAL_TEST_ENV) $T/gguf-moe-e512 $T/production-and-test.metallib chained-stres
 $(METAL_TEST_ENV) $T/gguf-moe-sigmoid $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-biased $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/gguf-moe-ungated $T/production-and-test.metallib
+$(METAL_TEST_ENV) $T/gguf-moe-deepseek $T/production-and-test.metallib
 $(METAL_TEST_ENV) $T/expert-store $(LIB)
 $(METAL_TEST_ENV) $T/kv-block-cache $(LIB)
 $(METAL_TEST_ENV) $T/kv-history-stream $(LIB)
 $(METAL_TEST_ENV) $T/qwen4-kernels $(LIB)
 $T/qwen4-kernels $(LIB) bitwise
+$(METAL_TEST_ENV) $T/deepseek41-kernels $(LIB)
 $(METAL_TEST_ENV) $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target
 $T/inkling2-target $(LIB) dev/tests/fixtures/inkling2-target bitwise
 $(METAL_TEST_ENV) $T/muse-glimmer-target $(LIB) dev/tests/fixtures/muse-glimmer-target
@@ -162,7 +164,7 @@ METAL_TEST_INPUTS := $(sort $(filter $(BUILD)/%,$(subst $(newline), ,$(METAL_TES
 # Benchmarks, tools and the tests of a real model, which no suite runs.
 TOOLS := model-runtime-oracle vision-encoder draft-attention-sweep draft-selector-sweep graph-encode-benchmark \
 	gguf-projection-benchmark gguf-moe-benchmark vision-tower-benchmark dense-linear-benchmark \
-	message-gate-benchmark weight-digests write-test-clip
+	message-gate-benchmark weight-digests write-test-clip deepseek41-forward
 
 # What the lists build, by the configuration it records.
 TEST_CONFIG_TARGETS := $(sort $(addprefix $T/,$(CPU_TESTS) $(TOOLS)) $(filter-out %.metallib,$(METAL_TEST_INPUTS)))
@@ -264,7 +266,7 @@ $T/lora-projection: dev/tests/engine/lora_projection_test.mm $(LIB)
 $T/lora-peft: dev/tests/engine/lora_peft_test.mm $(LIB)
 $T/ane-ffn: dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/ane-program-faults: dev/tests/engine/ane_program_faults_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
-$T/gguf-moe $T/gguf-moe-e512 $T/gguf-moe-sigmoid $T/gguf-moe-biased $T/gguf-moe-ungated: \
+$T/gguf-moe $T/gguf-moe-e512 $T/gguf-moe-sigmoid $T/gguf-moe-biased $T/gguf-moe-ungated $T/gguf-moe-deepseek: \
 	dev/tests/engine/gguf_moe_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) $T/production-and-test.metallib
 # Qwen3.8-Flash-Next's 512 experts, 10 per token, of width 640.
 $T/gguf-moe-e512: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=640 -DGGUF_MOE_EXPERTS=512 \
@@ -283,10 +285,18 @@ $T/gguf-moe-biased: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INT
 $T/gguf-moe-ungated: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=256 -DGGUF_MOE_INTERMEDIATE=1024 -DGGUF_MOE_EXPERTS=512 \
 	-DGGUF_MOE_TOP_K=8 -DGGUF_MOE_ROUTER=SigmoidNormalized -DGGUF_MOE_SHARED_SLICES=0 -DGGUF_MOE_SHARED_GATE=false \
 	-DGGUF_MOE_SELECTION_BIAS=true -DGGUF_MOE_ROUTED_SCALE=3.16f -DGGUF_MOE_ACTIVATION=ClampedSquare
+# DeepSeek-V4.1-Flash's routing: 384 experts, the top 6 by sqrt(softplus) plus a per-expert bias, weights scaled by
+# 1.5, one ungated shared slice and SwiGLUs clamped at 10, expert width 256 on a hidden size of 512.
+$T/gguf-moe-deepseek: ENGINE_TEST_CXXFLAGS += -DGGUF_MOE_HIDDEN=512 -DGGUF_MOE_INTERMEDIATE=256 \
+	-DGGUF_MOE_EXPERTS=384 -DGGUF_MOE_TOP_K=6 -DGGUF_MOE_ROUTER=SqrtSoftplusNormalized \
+	-DGGUF_MOE_SHARED_SLICES=1 -DGGUF_MOE_SHARED_GATE=false -DGGUF_MOE_SELECTION_BIAS=true \
+	-DGGUF_MOE_ROUTED_SCALE=1.5f -DGGUF_MOE_GATE_SOFTCAP=0 -DGGUF_MOE_UP_SOFTCAP=0 \
+	-DGGUF_MOE_SWIGLU_LIMIT=10.0f
 $T/expert-store: dev/tests/engine/expert_store_test.mm $(LIB)
 $T/kv-block-cache: dev/tests/engine/kv_block_cache_test.mm $(LIB)
 $T/kv-history-stream: dev/tests/engine/kv_history_stream_test.mm $(LIB)
 $T/qwen4-kernels: dev/tests/engine/qwen4_kernels_test.mm $(LIB)
+$T/deepseek41-kernels: dev/tests/engine/deepseek41_kernels_test.mm $(LIB)
 $T/inkling2-target: dev/tests/engine/inkling2_target_test.mm $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
 $T/muse-glimmer-target: dev/tests/engine/muse_glimmer_target_test.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT) \
 	$(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)
@@ -357,6 +367,7 @@ $T/vision-tower-benchmark: dev/benchmarks/vision_tower_benchmark.mm $(LIB)
 $T/dense-linear-benchmark: dev/benchmarks/dense_linear_benchmark.mm $(LIB)
 $T/backend-benchmark: dev/benchmarks/backend_benchmark.mm $(LIB) $(BUILD_ID_HEADER)
 $T/weight-digests: dev/tools/weight_digests.mm
+$T/deepseek41-forward: dev/tools/deepseek41_forward.mm $(ENGINE_INSTRUMENTED_METAL_OBJECT)
 $T/write-test-clip: dev/tools/write_test_clip.mm
 
 # Test kernels, every .metal file beside the tests, compiled as production's are, so that a test checks what ships.

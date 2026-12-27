@@ -377,7 +377,7 @@ def read_picture(path, side):
                 f"{path} cannot be read: it may be damaged or incomplete"
             ) from None
         raise ModelError(
-            f"{path}: {error}; save it as a PNG or JPEG file of at most 32 megapixels"
+            f"{path}: {error}; save it as a PNG or JPEG file of at most 64 megapixels"
         ) from None
 
 

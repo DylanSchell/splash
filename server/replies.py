@@ -75,7 +75,8 @@ class GeneratedTurns:
         self.stops = re.compile("|".join(map(re.escape, stops)))
         self.closes = chat_format.implied_closes
         syntax = chat_format.call_syntax
-        self.call, self.call_id = syntax.call_tag, added.get(syntax.call_tag)
+        # A call's tag, or its marker where its tags open a block of calls (DSML's).
+        self.call, self.call_id = syntax.call_marker, added.get(syntax.call_marker)
         self.value = syntax.value_open
         self.object = syntax.name_close if syntax.arguments == "object" else None
 

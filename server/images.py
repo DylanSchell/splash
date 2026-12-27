@@ -43,6 +43,8 @@ MAX_ASPECT = 200
 MAX_SOURCE_PIXELS = 64 * 1024 * 1024
 # A JPEG past this decodes reduced, though its decoder still visits every block.
 MAX_FULL_JPEG_PIXELS = MAX_SOURCE_PIXELS // 2
+# A larger JPEG than this is refused: a phone's of 48 megapixels decodes reduced.
+MAX_JPEG_SOURCE_PIXELS = 2 * MAX_SOURCE_PIXELS
 # Each scan visits every block, however few bytes it holds: pixels bound only one.
 MAX_JPEG_SCANS = 100
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
@@ -192,20 +194,20 @@ def _open(payload: bytes, size: Callable[[int, int], tuple[int, int]]):
         raise ImageError(UNPROCESSABLE)
     decoded = Image.open(io.BytesIO(payload), formats=IMAGE_FORMATS)
     pixels = decoded.height * decoded.width
-    if pixels > MAX_SOURCE_PIXELS:
+    if pixels > (MAX_JPEG_SOURCE_PIXELS if jpeg else MAX_SOURCE_PIXELS):
         raise ImageError(
             f"source image exceeds the pixel limit: {pixels} pixels > "
             f"{MAX_SOURCE_PIXELS}"
         )
     height, width = size(decoded.height, decoded.width)
-    if jpeg and pixels > MAX_FULL_JPEG_PIXELS:
+    if jpeg and (pixels > MAX_FULL_JPEG_PIXELS or pixels > MAX_SOURCE_PIXELS):
         # The blocks visited are bounded, not the scans or the pixels alone.
         if scans * pixels > MAX_JPEG_SCANS * MAX_FULL_JPEG_PIXELS:
             raise ImageError(UNPROCESSABLE)
         decoded.draft("RGB", (width, height))
-    elif decoded.mode == "I;16":
-        # Pillow's conversion cuts 16-bit gray off at 255 instead of scaling it.
-        decoded = decoded.point(lambda value: value / 256)
+        # Pillow decodes a JPEG it cannot draft at its full size.
+        if decoded.height * decoded.width > MAX_SOURCE_PIXELS:
+            raise ImageError(UNPROCESSABLE)
     return decoded, (height, width)
 
 
@@ -254,6 +256,8 @@ def _on_white(decoded):
     """An image in RGB, a transparent one composited: its hidden pixels usually store black."""
     from PIL import Image
 
+    # Pillow's conversion cuts 16-bit gray off at 255 instead of scaling it.
+    decoded = _eight_bit(decoded)
     if not decoded.has_transparency_data:
         # To convert an image in RGB would copy it.
         return decoded if decoded.mode == "RGB" else decoded.convert("RGB")
@@ -402,12 +406,12 @@ def prepare_inkling(payload: bytes, max_pixels: int = MAX_PIXELS) -> PreparedIma
 
     size = partial(inkling_size, max_pixels=max_pixels)
     with _decoding(payload, size) as (decoded, height, width, _):
-        # Resized before it is composited, so that the squares keep their 8 pixels.
-        transparent = decoded.has_transparency_data
-        image = decoded.convert("RGBA" if transparent else "RGB")
+        # A transparent image is resized first, its alpha premultiplied, so its
+        # checkerboard keeps 8-pixel squares at any size.
+        image = _in_color(decoded)
         if (image.height, image.width) != (height, width):
             image = image.resize((width, height), Image.Resampling.BILINEAR)
-        if transparent:
+        if image.mode == "RGBA":
             image = composite_on_checkerboard(image)
         grid_height = math.ceil(height / INKLING_FACTOR) * MERGE
         grid_width = math.ceil(width / INKLING_FACTOR) * MERGE

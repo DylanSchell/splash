@@ -18,7 +18,7 @@ These documents run from using Splash to working on it:
 - [Steps](steps.md): `splash steps`, by which another program, such as ComfyUI,
   has Splash compute a model: its messages.
 - [Internals](internals.md): the code's boundaries, installation, weight
-  loading, kernels, sparse attention, Neural Engine prefill, image and video
+  loading, kernels, sparse attention, latent attention, Neural Engine prefill, image and video
   generation, host steps, residency, admission and eviction, replay points,
   scheduling, sliding windows, the disk tier, the native protocol, and failures.
 - [Validate](validate.md): the checks, the release check and local benchmarks.
