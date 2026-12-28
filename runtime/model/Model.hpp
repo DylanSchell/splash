@@ -389,6 +389,9 @@ struct ModelBatchItem final {
   std::span<const uint32_t> inputTokens{};
   // Ascending page boundaries in (logicalPosition, logicalPosition + tokenCount]; at most one for a decode cycle.
   std::vector<StateCapture> stateCaptures{};
+  // Rows of the request's prompt before this one are needed by no layer of the model's decoder suffix, when
+  // its prefill is pruned to the suffix (0: every row is needed).
+  uint32_t decoderRowStart = 0;
   // Table j holds, by logical page, the j-th page of each block's window unit. Empty without a window.
   std::span<const std::vector<uint32_t>> windowTables{};
 
@@ -461,6 +464,24 @@ public:
 };
 
 namespace model {
+
+// A model's decoder suffix: the rows at the end of a prompt that its layers
+// at or after `firstLayer` need, when those layers read only compressed
+// history and their window (DeepSeek-V4.1's layers 20-39, which take the
+// compressed groups of layer 20). From an end `anchor` (a prompt's end, or a
+// state boundary it captures) the suffix covers `[anchor - rows, anchor)`:
+// layer `firstLayer + i` produces its outputs from row
+// `anchor - rows + offsets[i]` on, and its window projection from `window`
+// rows before that. Empty for a model that prunes no rows.
+struct DecoderSuffixRule final {
+  uint32_t firstLayer = 0;
+  uint32_t layerCount = 0;
+  uint32_t rows = 0;
+  // The first row each layer produces, from `anchor - rows` on.
+  std::array<uint32_t, 64> offsets{};
+  // The rows before a layer's first row its window projection reads.
+  uint32_t window = 0;
+};
 
 // The attention of a block-sparse target: a verify row attends at most selectedBlocks blocks of blockTokens tokens. Up
 // to denseHistoryTokens of history it reads the whole page table, which then holds only Full pages.
@@ -810,6 +831,9 @@ public:
                std::function<void()> completion) = 0;
   virtual void setDraftContextPlan(uint64_t requestId,
                                    DraftContextPlan plan) = 0;
+  // The rows from a prompt's end its decoder layers need (model/DecoderSuffixRule): none for a model that
+  // prunes no rows.
+  [[nodiscard]] virtual std::optional<DecoderSuffixRule> decoderSuffixRule() const { return std::nullopt; }
   [[nodiscard]] virtual PromptReads *promptReads() const noexcept { return nullptr; }
   // A ticket that is ready at once need not call `completion`.
   [[nodiscard]] virtual std::unique_ptr<ModelBatchTicket>

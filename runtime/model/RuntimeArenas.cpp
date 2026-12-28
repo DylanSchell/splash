@@ -16,7 +16,10 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   // Hidden1 is also large enough for the few fp32 rows a layer uses where the residual stream is fp32.
   put(TargetTensor::Hidden0, rows * target.hiddenSize * ops::elementBytes(target.residualElement()));
   put(TargetTensor::Hidden1, bytesFor<uint16_t>(rows * target.hiddenSize));
-  put(TargetTensor::Normalized, bytesFor<uint16_t>(rows * target.hiddenSize));
+  // DeepSeek-V4.1's pruned prefill runs its decoder layers from a row inside the chunk: a projection's input view
+  // from there to the chunk's last row holds the whole 32-row tiles a prefill projection stores past its rows.
+  const uint64_t normalizedRows = rows + (target.deepseek.present() ? 64 : 0);
+  put(TargetTensor::Normalized, bytesFor<uint16_t>(normalizedRows * target.hiddenSize));
   // Zero for a target without recurrent layers.
   const uint64_t recurrentRows = target.stateLayout.layers ? rows : 0;
   const ops::RecurrentWorkspace recurrent = target.recurrentWorkspace(recurrentRows);

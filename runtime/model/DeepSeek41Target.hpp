@@ -124,6 +124,9 @@ private:
   // open group.
   [[nodiscard]] metal::MetalBuffer ring(const metal::MetalBuffer &state, uint32_t layer) const;
   [[nodiscard]] metal::MetalBuffer openGroup(const metal::MetalBuffer &state, uint32_t paired) const;
+  // A pruned prefill chunk's ring of `layer` carried from `stateIn` to `stateOut` unchanged: the chunk's rows
+  // before the decoder suffix need none of its latents.
+  void passThroughRing(metal::CommandGraph &graph, const Rows &sequence, uint32_t layer) const;
   // Buffer `buffer` from row `row` of `width` values of `bytes` each to its
   // end: what a prefill projection of a tile from that row reads or writes,
   // whole tiles past its rows.
@@ -132,6 +135,10 @@ private:
 
   const DeepSeek41Weights &weights_;
   const DeepSeek41Dimensions &d_;
+  // The decoder suffix the prefill prunes layers from its first layer on to (DeepSeek-V4.1's layers 20-39, which
+  // read only compressed history and their window), when the engine hands the request its first row; none when
+  // SPLASH_DEEPSEEK41_DECODER_SUFFIX=0 or the model has no such layers.
+  std::optional<DecoderSuffixRule> suffixRule_;
   ops::ManifoldHyperShape mhc_{};
   ops::MoeShape moeShape_{};
   uint32_t prefillChunks_ = 0;

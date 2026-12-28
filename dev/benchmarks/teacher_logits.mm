@@ -165,12 +165,18 @@ void runWindow(model::Runtime &executor, std::span<const uint32_t> tokens, Windo
 
   WindowLogits logits(window.rows + 1, vocabulary);
   const auto started = std::chrono::steady_clock::now();
+  // The engine's decoder suffix pruning (DeepSeek-V4.1's layers 20-39): a cold prompt's prefill runs those layers
+  // on the rows they need from the prompt's end alone, as the engine hands the model their first row.
+  uint32_t decoderRowStart = 0;
+  if (const std::optional<model::DecoderSuffixRule> rule = executor.decoderSuffixRule(); rule && start > rule->rows)
+    decoderRowStart = start - rule->rows;
   const uint32_t chunk = executor.commandLimits().commandRows;
   for (uint32_t offset = 0; offset < start;) {
     const uint32_t count = std::min(chunk, start - offset);
     BatchPlan plan{.kind = WorkKind::Prefill, .items = {{id, count, offset}}, .decodeStage = DecodeStage::Regular};
     ModelBatchItem item{id, offset, count, pages, 1};
     item.windowTables = windowTables;
+    item.decoderRowStart = decoderRowStart;
     item.inputTokens = prompt.subspan(offset, count);
     const std::vector<ModelStepResult> results = executor.prefill(plan, std::span(&item, 1));
     require(results.size() == 1 && results[0].failure.empty() && results[0].consumedPromptTokens == count,

@@ -42,6 +42,7 @@ public:
       std::shared_ptr<const CompositeState> state, bool restoreDraft,
       std::function<void()> completion) override;
   void setDraftContextPlan(uint64_t requestId, DraftContextPlan plan) override;
+  [[nodiscard]] std::optional<DecoderSuffixRule> decoderSuffixRule() const override;
   [[nodiscard]] PromptReads *promptReads() const noexcept override;
   [[nodiscard]] std::vector<ModelStepResult>
   prefill(const BatchPlan &plan, std::span<const ModelBatchItem> items);

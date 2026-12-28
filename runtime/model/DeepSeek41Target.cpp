@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -50,6 +51,10 @@ constexpr uint32_t kLatent = LATENT_ATTENTION_DIM;
 
 template <class T> T *contents(const metal::MetalBuffer &buffer) { return static_cast<T *>(buffer.contents()); }
 
+// A prefill projection of `rows` rows stores whole 32-row tiles (GGUF_PREFILL_SHORT_ROWS) past them, and a MoE plan
+// of a few rows pads its input to MOE_NARROW_ROWS: a view that ends at its chunk's last row leaves room for both.
+constexpr uint32_t kProjectionPadRows = 64;
+
 // A float projection (F32, BF16 or a quantized type's rows as the GGUF
 // stores it) into fp32 rows, on the float tile a router runs on.
 void addFloatProjection(metal::CommandGraph &graph, const metal::MetalBuffer &input, const ops::Projection &projection,
@@ -78,6 +83,11 @@ struct DeepSeek41Target::Rows {
   // A decode step's row count of each lane (a uint32 per lane), past which
   // its rows attend nothing; none for a prefill's.
   metal::MetalBuffer verifyRows;
+  // A pruned prefill chunk's decoder suffix at the layer this Rows is for: `pruned` with
+  // the sequence-local rows `[actFrom, rows)` the layer produces and `[kvFrom, rows)` its window projection
+  // reads. Neither bound applies (0, 0) outside a pruned chunk.
+  bool pruned = false;
+  uint32_t actFrom = 0, kvFrom = 0;
 };
 
 // A step's scratch: what lives across a chunk's layers, its own; a layer's
@@ -128,7 +138,9 @@ void layoutScratch(const DeepSeek41Layout &layout, const ops::ManifoldHyperShape
   if (work) {
     s.mixChunks = allocate(ops::ManifoldHyperConnection::mixScratchBytes(mhc, rows), "deepseek41/mix");
     s.branch = allocate(rows * hidden * 2, "deepseek41/branch");
-    s.latentsRaw = allocate(uint64_t{rows} * kLatent * 2, "deepseek41/kv");
+    // A prefill projection writes whole 32-row tiles past its rows (GGUF_PREFILL_SHORT_ROWS), so a pruned decoder
+    // suffix's view from a row to the chunk's last holds up to 31 rows more than its own.
+    s.latentsRaw = allocate(uint64_t{rows + kProjectionPadRows} * kLatent * 2, "deepseek41/kv");
     s.latents = allocate(uint64_t{rows} * kLatent * 2, "deepseek41/latents");
     s.compressKv = allocate(uint64_t{rows + 1} * kLatent * 4, "deepseek41/compress-kv");
     s.compressGate = allocate(uint64_t{rows + 1} * kLatent * 4, "deepseek41/compress-gate");
@@ -218,6 +230,12 @@ DeepSeek41Target::DeepSeek41Target(const DeepSeek41Weights &weights, const QwenT
     throw std::invalid_argument("DeepSeek-V4.1 runs with its Engram tables streaming, which these weights do not");
   mhc_ = {layout.hiddenSize, d_.sinkhornIterations, d_.hcEpsilon, d_.normEpsilon};
   moeShape_ = geometry_.moeBlockShape();
+  // The decoder suffix: layers 20-39 read only compressed history and their window, so a prefill of a long prompt
+  // produces their rows from the suffix on alone (decoderSuffixRule). SPLASH_DEEPSEEK41_DECODER_SUFFIX=0 runs every
+  // layer over every row, as before.
+  const char *const suffixSwitch = std::getenv("SPLASH_DEEPSEEK41_DECODER_SUFFIX");
+  if (!suffixSwitch || std::strcmp(suffixSwitch, "0") != 0)
+    suffixRule_ = model::decoderSuffixRule(geometry_, ExecutionLimits::draftContextTokens);
   for (uint32_t layer = 0; layer < layout.layers; ++layer)
     if (DeepSeek41Dimensions::has(d_.compressorLayers, layer)) {
       pairedOf_.push_back(DeepSeek41Dimensions::has(d_.pairedLayers, layer)
@@ -285,6 +303,12 @@ metal::MetalBuffer DeepSeek41Target::ring(const metal::MetalBuffer &state, uint3
 metal::MetalBuffer DeepSeek41Target::openGroup(const metal::MetalBuffer &state, uint32_t paired) const {
   const uint64_t bytes = uint64_t{2} * kLatent * sizeof(float);
   return backend_.view(state, weights_.layout.deepseekWindowBytes() + paired * bytes, bytes);
+}
+
+void DeepSeek41Target::passThroughRing(metal::CommandGraph &graph, const Rows &sequence, uint32_t layer) const {
+  const uint32_t window = weights_.layout.slidingWindow;
+  ops::RowCopy::add(graph, ring(sequence.stateIn, layer), {0, kLatent, 0}, ring(sequence.stateOut, layer),
+                    {0, kLatent, 0}, window, kLatent);
 }
 
 metal::MetalBuffer DeepSeek41Target::fromRow(const metal::MetalBuffer &buffer, uint32_t row, uint32_t width,
@@ -457,23 +481,57 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
   const uint32_t pairs = layout.rotaryPairs, window = layout.slidingWindow, topK = d_.indexerTopGroups;
   const uint32_t keyStride = window + topK, source = sourceOf(index);
   const uint32_t groupWidth = d_.groupWidth(width), rank = d_.outputRank, joinedWidth = d_.outputGroups * rank;
-  ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.attentionMix.fn, layer.attentionMix.scale,
-                                       layer.attentionMix.base, s.mixChunks, s.attentionMixes, mhc_, rows);
-  ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previousMixes, layer.attentionNorm.buffer, normalized,
-                                           mhc_, rows);
+  // A pruned prefill chunk (one sequence): layers from the model's decoder suffix's first layer on produce the
+  // rows those layers need alone, the sequence-local rows [actFrom, rows), and their window projections read
+  // [kvFrom, rows). Outside them the sequences' rows are unpruned and all of `rows` run.
+  const bool pruned = !decode && !sequences.empty() && sequences.front().pruned;
+  if (pruned && sequences.size() != 1) throw std::logic_error("a pruned DeepSeek-V4.1 chunk holds one sequence");
+  const uint32_t outFrom = pruned ? sequences.front().actFrom : 0;
+  const uint32_t latentFrom = pruned ? sequences.front().kvFrom : 0;
+  const uint32_t seqBegin = pruned ? sequences.front().rowBegin : 0;
+  // Layer 20 publishes its compressed groups from every row of its chunk, so its mix and pre-norm read them all.
+  const uint32_t mixFrom =
+      pruned && index != d_.candidateLayer && latentFrom < sequences.front().rows ? seqBegin + latentFrom : 0;
+  if (!mixFrom) {
+    ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.attentionMix.fn, layer.attentionMix.scale,
+                                         layer.attentionMix.base, s.mixChunks, s.attentionMixes, mhc_, rows);
+    ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, previousMixes, layer.attentionNorm.buffer, normalized,
+                                             mhc_, rows);
+  } else {
+    const uint32_t n = rows - mixFrom;
+    ops::ManifoldHyperConnection::addMix(graph, fromRow(s.streams, mixFrom, MHC_STREAMS * hidden, 4),
+                                         layer.attentionMix.fn, layer.attentionMix.scale, layer.attentionMix.base,
+                                         s.mixChunks, fromRow(s.attentionMixes, mixFrom, MHC_MIXES, 4), mhc_, n);
+    ops::ManifoldHyperConnection::addPreNorm(graph, fromRow(s.streams, mixFrom, MHC_STREAMS * hidden, 4),
+                                             fromRow(previousMixes, mixFrom, MHC_MIXES, 4), layer.attentionNorm.buffer,
+                                             fromRow(normalized, mixFrom, hidden, 2), mhc_, n);
+  }
   // The rows' latents, normed, rotated at their positions and rounded to
   // FP8; a decode step keeps every layer's for its commit.
   const metal::MetalBuffer latents =
       decode ? rowsOf<uint16_t>(s.layerLatents, index * s.rows, s.rows, kLatent) : s.latents;
-  project(graph, normalized, layer.kv, s.latentsRaw, rows, linear);
-  ops::LatentRotation::add(graph, s.latentsRaw, false, layer.kvNorm.buffer, freqs, s.positions, latents,
-                           {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d_.normEpsilon}, rows);
+  if (!pruned) {
+    project(graph, normalized, layer.kv, s.latentsRaw, rows, linear);
+    ops::LatentRotation::add(graph, s.latentsRaw, false, layer.kvNorm.buffer, freqs, s.positions, latents,
+                             {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d_.normEpsilon}, rows);
+  } else if (latentFrom < sequences.front().rows) {
+    const uint32_t n = sequences.front().rows - latentFrom, at = seqBegin + latentFrom;
+    project(graph, fromRow(normalized, at, hidden, 2), layer.kv, fromRow(s.latentsRaw, at, kLatent, 2), n, linear);
+    ops::LatentRotation::add(graph, fromRow(s.latentsRaw, at, kLatent, 2), false, layer.kvNorm.buffer, freqs,
+                             rowsOf<uint32_t>(s.positions, at, n, 1), fromRow(latents, at, kLatent, 2),
+                             {1, kLatent, pairs, false, ops::LatentRounding::Fp8, true, d_.normEpsilon}, n);
+  }
   if (layer.compressor)
     for (const Rows &sequence : sequences) addSourceGroups(graph, s, index, sequence, normalized, kvLayers);
   const uint32_t tile = decode ? rows : kLayerTile;
   const float scale = 1.0F / std::sqrt(float(kLatent));
   for (uint32_t begin = 0; begin < rows; begin += tile) {
     const uint32_t n = std::min(tile, rows - begin);
+    if (pruned) {
+      // The tiles before the suffix's rows have no output of this layer's.
+      const uint32_t firstOut = seqBegin + outFrom, last = seqBegin + sequences.front().rows;
+      if (begin + n <= firstOut || begin >= last) continue;
+    }
     const metal::MetalBuffer positions = rowsOf<uint32_t>(s.positions, begin, n, 1);
     project(graph, decode ? normalized : fromRow(normalized, begin, hidden, 2), layer.queryA, s.qa, n, linear);
     ops::LatentRotation::add(graph, s.qa, false, layer.queryNorm.buffer, freqs, positions, s.qr,
@@ -482,8 +540,9 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
     ops::LatentRotation::add(graph, s.q, false, layer.queryNorm.buffer, freqs, positions, s.qRotated,
                              {heads, kLatent, pairs, false, ops::LatentRounding::None, false, 0.0F}, n);
     for (const Rows &sequence : sequences) {
-      const uint32_t first = std::max(sequence.rowBegin, begin);
+      uint32_t first = std::max(sequence.rowBegin, begin);
       const uint32_t end = std::min(sequence.rowBegin + sequence.rows, begin + n);
+      if (sequence.pruned) first = std::max(first, sequence.rowBegin + sequence.actFrom);
       if (first >= end) continue;
       const uint32_t count = end - first, at = first - begin;
       // A row reads the groups of its KV source its last indexer selected,
@@ -495,15 +554,18 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
       const metal::MetalBuffer keyIndices = rowsOf<uint32_t>(s.keyIndices, at, count, keyStride);
       const metal::MetalBuffer keyCounts = rowsOf<uint32_t>(s.keyCounts, at, count, 1);
       const metal::MetalBuffer rowPositions = rowsOf<uint32_t>(s.positions, first, count, 1);
+      // A pruned sequence's step latents start at its sequence's row kvFrom, its window's first key.
+      const uint32_t latentBase = sequence.rowBegin + (sequence.pruned ? sequence.kvFrom : 0);
+      const uint32_t latentRows = sequence.rows - (sequence.pruned ? sequence.kvFrom : 0);
       ops::LatentAttention::addKeys(
           graph, rowPositions, groups ? rowsOf<uint32_t>(s.selected, first, count, topK) : rowPositions, keyIndices,
           keyCounts,
-          {window, window, sequence.committed, groups ? ratioOf(source) : 0, sequence.verifyRows, sequence.lane},
-          selectedStride, keyStride,
-          count);
+          {window, window, sequence.committed + (sequence.pruned ? sequence.kvFrom : 0),
+           groups ? ratioOf(source) : 0, sequence.verifyRows, sequence.lane},
+          selectedStride, keyStride, count);
       ops::LatentAttention::add(
           graph, rowsOf<uint16_t>(s.qRotated, at, count, width),
-          {rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent), ring(sequence.stateIn, index), window},
+          {rowsOf<uint16_t>(latents, latentBase, latentRows, kLatent), ring(sequence.stateIn, index), window},
           {{}, sequence.pageTable, kvLayers[source]}, keyIndices, keyCounts, layer.sinks,
           rowsOf<float>(s.scores, at, count, heads * keyStride), s.parts,
           rowsOf<float>(s.out, at, count, heads * kLatent), heads, keyStride, scale, count);
@@ -524,15 +586,33 @@ void DeepSeek41Target::addAttention(metal::CommandGraph &graph, const Scratch &s
   }
   if (!decode)
     for (const Rows &sequence : sequences) {
-      const metal::MetalBuffer step = rowsOf<uint16_t>(latents, sequence.rowBegin, sequence.rows, kLatent);
+      const uint32_t base = sequence.rowBegin;
+      const uint32_t kvLocal = sequence.pruned ? sequence.kvFrom : 0;
+      if (!(sequence.rows > kvLocal)) {
+        passThroughRing(graph, sequence, index);
+        continue;
+      }
+      const metal::MetalBuffer step = rowsOf<uint16_t>(latents, base + kvLocal, sequence.rows - kvLocal, kLatent);
       const metal::MetalBuffer before = ring(sequence.stateIn, index);
-      ops::LatentAttention::addRingUpdate(graph, before, step, ring(sequence.stateOut, index), {}, sequence.committed,
-                                          sequence.rows, window);
-      for (const QwenTargetStateCapture &capture : sequence.captures)
+      ops::LatentAttention::addRingUpdate(graph, before, step, ring(sequence.stateOut, index), {},
+                                          sequence.committed + kvLocal, sequence.rows - kvLocal, window);
+      for (const QwenTargetStateCapture &capture : sequence.captures) {
+        // The ring update of a pruned layer takes whole windows of the step's latents: one from a row inside the
+        // window would need latents before the suffix (the engine keeps its boundaries after it).
+        if (sequence.pruned && kvLocal && capture.row < kvLocal + window)
+          throw std::logic_error("a DeepSeek-V4.1 state capture precedes the pruned decoder suffix's window");
         ops::LatentAttention::addRingUpdate(graph, before, step, ring(capture.auxiliary, index), {},
-                                            sequence.committed, capture.row, window);
+                                            sequence.committed + kvLocal, capture.row - kvLocal, window);
+      }
     }
-  ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);
+  if (!pruned)
+    ops::ManifoldHyperConnection::addPost(graph, s.streams, s.branch, s.attentionMixes, mhc_, rows);
+  else if (outFrom < sequences.front().rows) {
+    const uint32_t at = seqBegin + outFrom, n = sequences.front().rows - outFrom;
+    ops::ManifoldHyperConnection::addPost(graph, fromRow(s.streams, at, MHC_STREAMS * hidden, 4),
+                                          fromRow(s.branch, at, hidden, 2),
+                                          fromRow(s.attentionMixes, at, MHC_MIXES, 4), mhc_, n);
+  }
 }
 
 void DeepSeek41Target::addStreamCapture(metal::CommandGraph &graph, const metal::MetalBuffer &streams, uint32_t slot,
@@ -630,14 +710,112 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
   if (begins) readAhead(chunks);
   std::vector<ops::MoeLoadPart> parts;
   for (uint32_t c = 0; c < chunks.size(); ++c) parts.push_back({&ffn[c], &plans[c]});
+  // The decoder suffix: a chunk of one sequence whose request carries a decoder row start (the engine's, from
+  // the model's rule: rows before it are needed by no layer from the suffix's first layer on) runs those layers on
+  // the rows they need alone. A chunk of more than one sequence, and a layer whose experts stream, keeps every row.
+  struct ChunkPrune final {
+    bool applies = false;
+    uint64_t start = 0;
+  };
+  std::vector<ChunkPrune> prune(chunks.size());
+  if (suffixRule_)
+    for (uint32_t c = 0; c < chunks.size(); ++c) {
+      const QwenTargetPrefillChunk &chunk = chunks[c];
+      if (chunk.sequences.size() != 1) continue;
+      const QwenTargetPrefillSequence &sequence = chunk.sequences.front();
+      const uint64_t start = sequence.request.decoderRowStart;
+      if (!start || sequence.request.tokens.size() <= start) continue;
+      prune[c] = {.applies = true, .start = start};
+    }
   for (uint32_t index = layers.first; index < layers.end; ++index) {
     const DeepSeek41LayerWeights &layer = weights_.layers[index];
+    for (uint32_t c = 0; c < chunks.size(); ++c)
+      for (Rows &rows : sequences[c]) {
+        rows.pruned = false;
+        rows.actFrom = 0;
+        rows.kvFrom = 0;
+      }
+    // The rows each chunk runs at this layer when it is pruned to the decoder suffix: its outputs, its window
+    // projection's latents, and layer 20's publication of its compressed groups from every row.
+    struct Bounds final {
+      bool pruned = false, outputs = false, latents = false, publish = false;
+      uint32_t actFrom = 0, kvFrom = 0;
+    };
+    std::vector<Bounds> bounds(chunks.size());
+    bool anyPruned = false;
+    const bool pruneLayer = suffixRule_ && index >= suffixRule_->firstLayer && layer.ffn.stream == nullptr;
+    for (uint32_t c = 0; pruneLayer && c < chunks.size(); ++c) {
+      if (!prune[c].applies) continue;
+      const Rows &sequence = sequences[c].front();
+      const uint64_t needOut = prune[c].start + suffixRule_->offsets[index - suffixRule_->firstLayer];
+      const uint64_t committed = sequence.committed, end = committed + sequence.rows;
+      Bounds &b = bounds[c];
+      b.pruned = true;
+      b.actFrom = needOut >= end ? sequence.rows : needOut <= committed ? 0 : uint32_t(needOut - committed);
+      const uint64_t kvNeed = needOut > suffixRule_->window ? needOut - suffixRule_->window : 0;
+      b.kvFrom = kvNeed >= end ? sequence.rows : kvNeed <= committed ? 0 : uint32_t(kvNeed - committed);
+      b.outputs = b.actFrom < sequence.rows;
+      b.latents = b.kvFrom < sequence.rows;
+      b.publish = index == d_.candidateLayer;
+      anyPruned = anyPruned || b.pruned;
+    }
+    if (!anyPruned) {
+      for (uint32_t c = 0; c < chunks.size(); ++c) {
+        const QwenTargetPrefillChunk &chunk = chunks[c];
+        const Scratch &s = prefill_[c];
+        if (layer.engram)
+          addEngram(graph, s, chunk.buffers.linearScratch, false, index, chunk.rows,
+                    engramLayers * chunk.rows * perToken);
+        if (const auto slot = geometry_.captureSlot(index))
+          for (const QwenTargetPrefillSequence &sequence : chunk.sequences)
+            for (const QwenTargetPrefillCapture &capture : sequence.captures) {
+              addStreamCapture(graph,
+                               rowsOf<float>(s.streams, capture.sourceStart, capture.rows,
+                                             MHC_STREAMS * layout.hiddenSize),
+                               *slot, chunk.buffers.captured, capture.destinationStart, capture.rows);
+            }
+        addAttention(graph, s, chunk.buffers.linearScratch, false, index, sequences[c], chunk.rows,
+                     chunk.buffers.normalized, index ? s.ffnMixes : firstMixes_, kvLayers);
+        ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
+                                             s.mixChunks, s.ffnMixes, mhc_, chunk.rows);
+        ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
+                                                 chunk.buffers.normalized, mhc_, chunk.rows);
+        ops::MoE::addRouting(graph, ffn[c], layer.ffn, plans[c]);
+      }
+      // A streamed block's load of the union of the chunks' experts, the first
+      // chunk's passes over those resident before it running beside it, each
+      // later chunk's after the chunk before it's (QwenTarget::addPrefillLayers).
+      const bool streams = layer.ffn.stream != nullptr;
+      if (streams) {
+        const std::array<std::function<void()>, 1> beside{
+            [&] { ops::MoE::addResident(graph, ffn[0], layer.ffn, plans[0]); }};
+        layer.ffn.stream->addLoad(graph, parts, layer.ffn.streamBlock, beside);
+      }
+      for (uint32_t c = 0; c < chunks.size(); ++c) {
+        const Scratch &s = prefill_[c];
+        if (streams && c) ops::MoE::addResident(graph, ffn[c], layer.ffn, plans[c]);
+        ops::MoE::addRouted(graph, ffn[c], layer.ffn, plans[c]);
+        ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, chunks[c].rows);
+      }
+      continue;
+    }
+    // A pruned layer runs each chunk's own passes: no layer here streams its experts.
     for (uint32_t c = 0; c < chunks.size(); ++c) {
       const QwenTargetPrefillChunk &chunk = chunks[c];
       const Scratch &s = prefill_[c];
+      const uint32_t rows = chunk.rows;
+      const Bounds &b = bounds[c];
+      if (b.pruned && !b.outputs && !b.latents && !b.publish) {
+        for (const Rows &sequence : sequences[c]) passThroughRing(graph, sequence, index);
+        continue;
+      }
+      for (Rows &sequence : sequences[c]) {
+        sequence.pruned = b.pruned;
+        sequence.actFrom = b.actFrom;
+        sequence.kvFrom = b.kvFrom;
+      }
       if (layer.engram)
-        addEngram(graph, s, chunk.buffers.linearScratch, false, index, chunk.rows,
-                  engramLayers * chunk.rows * perToken);
+        addEngram(graph, s, chunk.buffers.linearScratch, false, index, rows, engramLayers * rows * perToken);
       if (const auto slot = geometry_.captureSlot(index))
         for (const QwenTargetPrefillSequence &sequence : chunk.sequences)
           for (const QwenTargetPrefillCapture &capture : sequence.captures) {
@@ -646,28 +824,38 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph
                                            MHC_STREAMS * layout.hiddenSize),
                              *slot, chunk.buffers.captured, capture.destinationStart, capture.rows);
           }
-      addAttention(graph, s, chunk.buffers.linearScratch, false, index, sequences[c], chunk.rows,
+      addAttention(graph, s, chunk.buffers.linearScratch, false, index, sequences[c], rows,
                    chunk.buffers.normalized, index ? s.ffnMixes : firstMixes_, kvLayers);
-      ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
-                                           s.mixChunks, s.ffnMixes, mhc_, chunk.rows);
-      ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
-                                               chunk.buffers.normalized, mhc_, chunk.rows);
-      ops::MoE::addRouting(graph, ffn[c], layer.ffn, plans[c]);
-    }
-    // A streamed block's load of the union of the chunks' experts, the first
-    // chunk's passes over those resident before it running beside it, each
-    // later chunk's after the chunk before it's (QwenTarget::addPrefillLayers).
-    const bool streams = layer.ffn.stream != nullptr;
-    if (streams) {
-      const std::array<std::function<void()>, 1> beside{
-          [&] { ops::MoE::addResident(graph, ffn[0], layer.ffn, plans[0]); }};
-      layer.ffn.stream->addLoad(graph, parts, layer.ffn.streamBlock, beside);
-    }
-    for (uint32_t c = 0; c < chunks.size(); ++c) {
-      const Scratch &s = prefill_[c];
-      if (streams && c) ops::MoE::addResident(graph, ffn[c], layer.ffn, plans[c]);
-      ops::MoE::addRouted(graph, ffn[c], layer.ffn, plans[c]);
-      ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, chunks[c].rows);
+      if (b.pruned && !b.outputs) continue;
+      const uint32_t from = b.pruned ? sequences[c].front().rowBegin + b.actFrom : 0;
+      if (!from) {
+        ops::ManifoldHyperConnection::addMix(graph, s.streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
+                                             s.mixChunks, s.ffnMixes, mhc_, rows);
+        ops::ManifoldHyperConnection::addPreNorm(graph, s.streams, s.attentionMixes, layer.ffnNorm.buffer,
+                                                 chunk.buffers.normalized, mhc_, rows);
+        ops::MoE::addRouting(graph, ffn[c], layer.ffn, plans[c]);
+        ops::MoE::addRouted(graph, ffn[c], layer.ffn, plans[c]);
+        ops::ManifoldHyperConnection::addPost(graph, s.streams, s.ffnOut, s.ffnMixes, mhc_, rows);
+      } else {
+        const uint32_t n = rows - from;
+        const uint32_t hidden = layout.hiddenSize;
+        const metal::MetalBuffer streams = fromRow(s.streams, from, MHC_STREAMS * hidden, 4);
+        ops::ManifoldHyperConnection::addMix(graph, streams, layer.ffnMix.fn, layer.ffnMix.scale, layer.ffnMix.base,
+                                             s.mixChunks, fromRow(s.ffnMixes, from, MHC_MIXES, 4), mhc_, n);
+        ops::ManifoldHyperConnection::addPreNorm(graph, streams, fromRow(s.attentionMixes, from, MHC_MIXES, 4),
+                                                 layer.ffnNorm.buffer,
+                                                 fromRow(chunk.buffers.normalized, from, hidden, 2), mhc_, n);
+        const ops::MoeBuffers moe{.input = fromRow(chunk.buffers.normalized, from, hidden, 2),
+                                  .residual = fromRow(zeros_, from, hidden, 2),
+                                  .output = fromRow(s.ffnOut, from, hidden, 2),
+                                  .scratch = chunk.buffers.moe};
+        const ops::MoePlan plan =
+            operators_.moe(moeShape_, geometry_.moeRouterFormat, n, ops::StepKind::Prefill);
+        ops::MoE::addRouting(graph, moe, layer.ffn, plan);
+        ops::MoE::addRouted(graph, moe, layer.ffn, plan);
+        ops::ManifoldHyperConnection::addPost(graph, streams, fromRow(s.ffnOut, from, hidden, 2),
+                                              fromRow(s.ffnMixes, from, MHC_MIXES, 4), mhc_, n);
+      }
     }
   }
   std::vector<metal::MetalBuffer> outputs;

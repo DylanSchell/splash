@@ -1202,12 +1202,35 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   addStateBoundary(active, stateBoundary, promptReplayBoundary(active), false, true);
 
   static_cast<void>(addSharedPrefillBoundaries(active, stateBoundary, true));
+  // The model's decoder suffix (DeepSeek-V4.1's layers 20-39): a cold prompt's prefill computes those layers on
+  // the rows they need alone, so of the checkpoints none below that suffix's first row is captured, and no
+  // boundary below it may be planned later. A boundary the suffix reaches (a replay point near the prompt's end)
+  // keeps the rows it needs.
+  active.decoderRowStart = 0;
+  active.decoderCaptureMin = 0;
+  if (stateBoundary == 0) {
+    if (const std::optional<model::DecoderSuffixRule> rule = model_.decoderSuffixRule(); rule && rule->rows) {
+      uint32_t anchor = active.promptTokens;
+      for (const Request::StateBoundary &boundary : active.stateBoundaries)
+        if (!boundary.disposable) anchor = std::min(anchor, boundary.tokens);
+      if (anchor > rule->rows) {
+        active.decoderRowStart = anchor - rule->rows;
+        active.decoderCaptureMin = anchor;
+        std::erase_if(active.stateBoundaries, [&](const Request::StateBoundary &boundary) {
+          return boundary.disposable && boundary.tokens < anchor;
+        });
+      }
+    }
+  }
   return pendingDraftStatePlan(active, stateBoundary);
 }
 
 bool Engine::addStateBoundary(Request &active, uint32_t after, uint32_t tokens,
                               bool disposable, bool completeAfter) {
   if (tokens <= after || tokens > replayStateBoundary(active))
+    return false;
+  // A pruned prefill has no rows before decoderRowStart: a boundary whose state would need them is not captured.
+  if (active.decoderRowStart && tokens < active.decoderCaptureMin)
     return false;
   const auto remaining = active.stateBoundaries.begin() + active.stateBoundaryCursor;
   const auto found = std::lower_bound(
@@ -1600,6 +1623,7 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
               .subspan(scheduled.promptOffset, scheduled.tokenCount);
     active.fittingRows += std::min(active.fittingRows, std::numeric_limits<uint32_t>::max() - active.fittingRows);
     item.stateCaptures = std::move(states[index]);
+    item.decoderRowStart = active.decoderRowStart;
     items.push_back(std::move(item));
   }
   return Prepared::Runnable;

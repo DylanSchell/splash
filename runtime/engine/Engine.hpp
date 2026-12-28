@@ -353,6 +353,11 @@ private:
     std::pair<uint64_t, uint32_t> sharedPrefix{};  // producer admission, shared tokens
     std::vector<StateBoundary> stateBoundaries;
     size_t stateBoundaryCursor = 0;
+    // Rows of its prompt before this one are needed by no layer of the model's decoder suffix, which a pruned
+    // prefill runs on the suffix rows alone (0: every row is needed). `decoderCaptureMin` is the first state
+    // boundary whose rows the suffix covers; of the checkpoints, none below it is captured.
+    uint32_t decoderRowStart = 0;
+    uint32_t decoderCaptureMin = 0;
     uint64_t peersThrough = 0;  // submissions considered for shared boundaries
     StateCheckpoint latestCheckpoint;
     uint32_t captureRefusedAt = 0;

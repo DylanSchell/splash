@@ -587,6 +587,9 @@ struct Runtime::Impl {
     std::vector<Lane> lanes;
     bool derived = false;
   };
+  // The rows from a prompt's end the model's decoder layers need, when its layers from one on can be pruned
+  // (DeepSeek-V4.1's layers 20-39); none for a model that prunes nothing.
+  std::optional<DecoderSuffixRule> decoderSuffix;
   std::optional<DraftAhead> draftAhead;
   // RanAhead: the last cycle's tail already ran the draft layers and wrote their inputs.
   enum class DraftLayers : uint8_t { Run, RanAhead };
@@ -623,6 +626,7 @@ struct Runtime::Impl {
                         value.model.target)),
         aneFfn(value.aneFfn), blockCache(value.blockCache), historyStream(value.historyStream),
         limits(limitsWith(aneFfn)) {
+    decoderSuffix = model::decoderSuffixRule(geometry.target, ExecutionLimits::draftContextTokens);
     if (states.layout() != model.stateLayout(states.layout().target.format, states.layout().target.cachedCodes) ||
         kvPages.layout() != model.targetKvLayout(kvPages.layout().format) || !blockCache != !historyStream) {
       throw std::invalid_argument(
@@ -1656,8 +1660,10 @@ struct Runtime::Impl {
   }
 
   // What the target may read of a request beyond a step's rows.
-  QwenTargetRequest targetRequest(const Request &entry) const {
-    return {entry.tokens, [this, &entry](uint64_t logical) { return ropePosition(entry, logical); }};
+  QwenTargetRequest targetRequest(const Request &entry, uint32_t decoderRowStart = 0) const {
+    return {entry.tokens,
+            [this, &entry](uint64_t logical) { return ropePosition(entry, logical); },
+            decoderRowStart};
   }
 
   // The states captured before a sequence's last row; one at its end takes the state the sequence writes.
@@ -2082,7 +2088,7 @@ struct Runtime::Impl {
         destination.lane = sequence.lane;
         destination.rowBegin = sequence.rowBegin;
         destination.rows = part.tokenCount;
-        destination.request = targetRequest(*sequence.entry);
+        destination.request = targetRequest(*sequence.entry, items[sequence.lane].decoderRowStart);
         destination.chunk = sequence.chunk;
         destination.pageTables = sequence.tables.pages;
         destination.indexTable = sequence.tables.index;
@@ -3948,6 +3954,8 @@ std::shared_ptr<StateReservation> Runtime::reserveState(uint64_t requestId, uint
 }
 
 bool Runtime::capturesInDecode() const noexcept { return impl_->capturesInDecode(); }
+
+std::optional<DecoderSuffixRule> Runtime::decoderSuffixRule() const { return impl_->decoderSuffix; }
 
 std::shared_ptr<StateReservation> Runtime::borrowReply(uint64_t requestId) {
   const auto layout = impl_->states.layout();

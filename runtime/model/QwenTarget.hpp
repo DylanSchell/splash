@@ -214,6 +214,37 @@ struct QwenTargetGeometry final : QwenTargetDimensions {
   }
 };
 
+// A model's decoder suffix: the rows at the end of a prompt that its layers
+// at or after `firstLayer` need, when those layers read only compressed
+// history and their window (DeepSeek-V4.1's layers 20-39, which take the
+// compressed groups of layer 20). From an end `anchor` (a prompt's end, or a
+// state boundary it captures) the suffix covers `[anchor - rows, anchor)`:
+// layer `firstLayer + i` produces its outputs from row
+// `anchor - rows + offsets[i]` on, and its window projection from
+// `window` rows before that. None for a model that prunes nothing.
+[[nodiscard]] inline std::optional<DecoderSuffixRule>
+decoderSuffixRule(const QwenTargetGeometry &geometry, uint32_t draftWindow) {
+  const DeepSeek41Dimensions &deepseek = geometry.deepseek;
+  if (!deepseek.present() || !deepseek.candidateLayer || geometry.layers <= deepseek.candidateLayer ||
+      geometry.slidingWindow < 2)
+    return std::nullopt;
+  const uint32_t first = deepseek.candidateLayer, window = geometry.slidingWindow - 1;
+  std::array<uint32_t, 64> needed{};
+  needed[geometry.layers - 1] = 1;
+  for (const uint32_t layer : geometry.captureLayers())
+    if (layer && layer < geometry.layers) needed[layer - 1] = std::max(needed[layer - 1], draftWindow);
+  for (uint32_t layer = geometry.layers - 1; layer-- > first;)
+    needed[layer] = std::max(needed[layer], needed[layer + 1] + window);
+  DecoderSuffixRule rule;
+  rule.firstLayer = first;
+  rule.layerCount = geometry.layers - first;
+  rule.rows = needed[first];
+  rule.window = window;
+  for (uint32_t layer = first; layer < geometry.layers; ++layer)
+    rule.offsets[layer - first] = rule.rows - needed[layer];
+  return rule;
+}
+
 struct QwenTargetPrefillCapture final {
   uint32_t sourceStart = 0;
   uint32_t destinationStart = 0;
@@ -233,6 +264,9 @@ struct QwenTargetStateCapture final {
 struct QwenTargetRequest final {
   std::span<const uint32_t> tokens;
   std::function<std::array<uint32_t, 3>(uint64_t)> rotary;
+  // Rows of this prompt before this one are needed by no layer of the model's decoder suffix (0: every row is);
+  // the engine's, which keeps the state boundaries a pruned prefill can capture inside it.
+  uint32_t decoderRowStart = 0;
 };
 
 // Chunk rows whose embeddings an image gives in place of its placeholder tokens.
