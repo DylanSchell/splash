@@ -965,9 +965,11 @@ follows:
   children, so a sampled row draws from the target's distribution and a lane
   keeps a proposal where it is that draw.
 - A prefill runs a layer's queries, attention and output projections in tiles
-  of 256 rows, each sequence's rows of a tile through its indexer in pieces
-  whose scores of every group fit 64 MiB. Its indexer layers wait for the
-  host after every 512 rows of a chunk: their scores grow with the context,
+  of 1024 rows, and of 512 in its indexer layers, each sequence's rows of a
+  tile through its indexer in pieces whose scores of every group fit 64 MiB.
+  A layer's passes run one after another, so tiles of few rows leave a large
+  GPU's cores idle. Its indexer layers wait for the host after every tile:
+  their scores grow with the context,
   and a layer's attention of a command's 8192 rows at 60K tokens took 2.5 s
   on an M4 Pro and past Metal's 5 s bound on a wait while it was hot
   ([Host steps](#host-steps)). A step of more than 16 rows
