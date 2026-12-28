@@ -4240,7 +4240,7 @@ void Runtime::beginWarmupLanes(ModelRequest request, std::span<const ModelBatchI
 std::vector<uint32_t> Runtime::prefillRowClasses() const { return impl_->prefillClasses; }
 std::string Runtime::activationsDescription(uint32_t contextTokens) const {
   // Relative attention variants, or without any each attention layer's paged one; attention over single tokens takes no
-  // INT8 queries.
+  // INT8 queries. DeepSeek-V4.1's latent attention is neither paged nor relative.
   const std::vector<ops::RelativeAttentionVariant> relative = std::visit(
       [](const auto &layout) {
         const auto variants = layout.relativeAttention();
@@ -4249,7 +4249,8 @@ std::string Runtime::activationsDescription(uint32_t contextTokens) const {
       impl_->geometry.layout);
   std::vector<ops::AttentionVariant> paged;
   const QwenTargetGeometry &target = impl_->geometry.target;
-  const bool pages = relative.empty() && target.kvLayout.reads != kv::Reads::SelectedTokens;
+  const bool pages = relative.empty() && !target.deepseek.present() &&
+                     target.kvLayout.reads != kv::Reads::SelectedTokens;
   for (uint32_t layer = 0; pages && layer < target.kvLayout.attentionLayers; ++layer)
     if (std::find(paged.begin(), paged.end(), target.attentionVariant(layer)) == paged.end())
       paged.push_back(target.attentionVariant(layer));
