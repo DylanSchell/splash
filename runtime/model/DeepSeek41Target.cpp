@@ -628,7 +628,7 @@ void DeepSeek41Target::addStreamCapture(metal::CommandGraph &graph, const metal:
 std::vector<metal::MetalBuffer> DeepSeek41Target::addPrefill(metal::CommandGraph &graph,
                                                              std::span<const QwenTargetPrefillChunk> chunks,
                                                              const kv::PageStorage &kv, SpilledKvReads &,
-                                                             QwenPrefillLayers layers, ops::AneFfn *) {
+                                                             QwenPrefillLayers layers, ops::AneSplit *) {
   const DeepSeek41Layout &layout = weights_.layout;
   if (chunks.size() == 1 && chunks.front().decode) {
     if (layers.first || layers.end != layout.layers)
