@@ -158,7 +158,12 @@ class GeneratedTurnsTests(HarnessTestCase):
                     [call] = conversation.messages[-2]["tool_calls"]
                     call["function"]["arguments"] = '{"path": "a changed name"}'
                     text = self.family.decode(conversation.text_tokens())
-                    before = held[: len(held) - held[::-1].index(opens)]
+                    if chat_format.call_syntax.calls_open:
+                        # A turn's calls open one block, whose marker comes before its first call.
+                        opens_at = len(asked) + held[len(asked) :].index(opens)
+                        before = held[: opens_at + 1]
+                    else:
+                        before = held[: len(held) - held[::-1].index(opens)]
                     sent = conversation.runtime.requests[-1].frame
                     self.assertGreater(sent.head_tokens, 0)
                     tag, *mark = sent.call_opening

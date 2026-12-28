@@ -463,7 +463,7 @@ void testVerifyRows(const char *metallibPath, RuntimeResourcesConfig moe) {
                "seeded outputs can differ from run to run.",
                true, "a MoE target whose experts stream did not follow its cost line's floor");
   moe.verifyRows = model::VerifyRows::All;
-  requireStart(moe, "Decode cycles verify up to eight rows a request (--verify-rows all).", false,
+  requireStart(moe, "Decode cycles verify every row of the draft's block (--verify-rows all).", false,
                "--verify-rows all did not verify every row of a MoE target");
   const test::TemporaryDirectory root("splash-verify-rows");
   requireStart(loadableConfig(metallibPath, root.path(), "verify-rows-test"), budgeted, true,
@@ -1460,7 +1460,11 @@ void testADraftlessModelDecodes(const char *metallibPath) {
   log = test::capturedStderr([&] {
     for (uint32_t lane = 0; lane < 2; ++lane) {
       ModelRequest request{.id = ids[lane], .prompt = prompt, .maxNewTokens = 64};
-      if (lane) request.sampling.temperature = 1.0F;
+      // A drawn stop token would end the lane before the other's 32 tokens; the sampled lane ignores them.
+      if (lane) {
+        request.sampling.temperature = 1.0F;
+        request.flags = RequestIgnoreEndOfSequence;
+      }
       executor.beginColdRequest(request, lane);
       ModelBatchItem chunk{.requestId = ids[lane], .tokenCount = tokens, .pageTable = pages[lane],
                            .pageTableRevision = 1};

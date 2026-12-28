@@ -824,10 +824,11 @@ class Frontend:
             body.get("response_format")
         )
         # Render PDFs only after every check: a render can hold the only PDF worker for a long time.
-        messages = template_messages(
-            render_files(messages, deadline=deadline, without_slot=without_slot),
-            syntax=self.chat_format.call_syntax,
-        )
+        messages = render_files(messages, deadline=deadline, without_slot=without_slot)
+        if self.chat_format.call_syntax.arguments != "object":
+            messages = template_messages(
+                messages, syntax=self.chat_format.call_syntax
+            )
         return Prompt(
             messages=messages,
             tools=tools,

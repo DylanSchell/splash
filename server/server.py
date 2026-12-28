@@ -1073,9 +1073,11 @@ ROUTES = {
     ("DELETE", dialects.generation.VIDEO_PATH): Route(dialects.generation.delete_video),
     ("GET", dialects.generation.CONTENT_PATH): Route(dialects.generation.get_content),
     ("POST", "/v1/memory/release"): Route(
-        FrontendHandler._post_memory_release, fieldless=True
+        FrontendHandler._post_memory_release, gate="token_counts", fieldless=True
     ),
-    ("POST", "/v1/gpu-share"): Route(FrontendHandler._post_gpu_share),
+    ("POST", "/v1/gpu-share"): Route(
+        FrontendHandler._post_gpu_share, gate="token_counts"
+    ),
 }
 
 

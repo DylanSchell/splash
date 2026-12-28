@@ -103,7 +103,8 @@ ExpertLayout expertLayout(const gguf::StreamedExperts &experts, ops::MoeShape sh
     }
     return layout;
   }
-  for (size_t z = 0; z < layout.size(); ++z) {
+  // Without a gate its projection stays of no rows, planes or reads.
+  for (size_t z = shape.gated() ? 0 : 1; z < layout.size(); ++z) {
     const gguf::Repack &repack = experts.projections[z];
     if (repack.format >= GGUF_FMT_COUNT || repack.rows != shape.experts * rows[z] || repack.columns != columns[z])
       throw std::invalid_argument("streamed experts do not match the MoE shape");
@@ -344,17 +345,17 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape, uint32_
   }
   // Without guests every streamed size keeps slots that each long chunk reads into again.
   const auto streaming = std::ranges::count_if(g.blocks, [](uint32_t blocks) { return blocks > 1; });
-  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout)
-    for (size_t z = 0; z < 3; ++z) {
-      if (g.blocks[layout] > 1 || !streaming)
-        g.placeBytes[z] = std::max(g.placeBytes[z], g.layouts[layout][z].placeBytes());
-      if (g.layouts[layout][z].stored[0]) g.sourcePlanes = 3;
-    }
   g.chunkPlaces = stagingOf(g, shape).count;
   if (streaming >= kGuestSizes && g.chunkPlaces >= 4 && !g.metadataBytes) {
     g.guests = g.chunkPlaces / 2;
     g.chunkPlaces -= g.guests;
   }
+  for (uint32_t layout = 0; layout < g.layouts.size(); ++layout)
+    for (size_t z = 0; z < 3; ++z) {
+      if (g.streams(layout) || !streaming)
+        g.placeBytes[z] = std::max(g.placeBytes[z], g.layouts[layout][z].placeBytes());
+      if (g.layouts[layout][z].stored[0]) g.sourcePlanes = 3;
+    }
   const Places staging = stagingOf(g, shape);
   for (const ExpertLayout &layout : g.layouts)
     while (g.guests && !guestsFit(layout, g.guests, staging, staging.count - g.chunkPlaces)) --g.guests;
@@ -370,11 +371,25 @@ Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape, uint32_
       fewest = std::min(fewest, blocks);
     }
     if (groups.size() < 2 || memoryBytes >= fixed + bytesAt(g, 1.0 / double(fewest), shape)) {
-      // Guests of a uniform size take whole slots of the staging's tail.
+      // A uniform size's guests find room in its projection's share of the staging's tail, one slot
+      // to a guest chunk: more would lie slotBytes apart past it.
       const Places st = stagingOf(g, shape);
-      const uint64_t tail = st.count > g.chunkPlaces ? st.bytes() - st.at(g.chunkPlaces, 0) : 0;
-      for (uint32_t size = 0; size < g.sizeLayouts.size(); ++size)
-        while (g.guests && g.slotBytes[size] && g.guests * g.slotBytes[size] > tail) --g.guests;
+      const uint64_t tail = st.count > g.chunkPlaces ? st.count - g.chunkPlaces : 0;
+      bool uniform = false;
+      for (uint32_t size = 0; size < g.sizeLayouts.size(); ++size) uniform = uniform || g.slotBytes[size] != 0;
+      if (uniform) g.guests = std::min(g.guests, 1u);
+      while (g.guests) {
+        bool fits = true;
+        for (uint32_t size = 0; size < g.sizeLayouts.size(); ++size)
+          for (const uint32_t layout : g.sizeLayouts[size])
+            for (size_t z = 0; z < 3; ++z) {
+              uint64_t bytes = 0;
+              for (const uint64_t plane : g.layouts[layout][z].planes) bytes += alignWeightOffset(plane);
+              if (bytes > tail * st.width[z]) fits = false;
+            }
+        if (fits) break;
+        --g.guests;
+      }
       return g;
     }
   }
@@ -744,6 +759,7 @@ const ExpertStore::Impl::Group &ExpertStore::Impl::addGroup(Reads &reads, uint32
   Group &group = reads.groups.emplace_back(Group{index, expert, place, {}});
   for (uint32_t z = 0; z < 3; ++z) {
     const ProjectionLayout &projection = layoutOf(index)[z];
+    if (!projection.rows) continue;
     const gguf::Repack &repack = block.experts.projections[z];
     const uint64_t first = uint64_t{expert} * projection.rows;
     // Where the file stores each staged plane; none where the rows are built.
@@ -1601,28 +1617,27 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
             planes[v].insert(planes[v].end(), 3, impl.staging);
             continue;
           }
-          const uint64_t at = impl.places.at(geometry.chunkPlaces, static_cast<uint32_t>(z));
+          uint64_t at = impl.places.at(geometry.chunkPlaces, static_cast<uint32_t>(z));
           if (size.slotBytes) {
-            // Whole uniform slots of the staging's tail, one region from each plane's place in the first.
-            const uint64_t base = at + from * size.slotBytes;
+            // A uniform size's guest lies in the tail, one slot a guest chunk (geometryOf keeps it to one), so
+            // its planes follow one another as the layout's planes do.
+            if (count != 1 || from != 0) throw std::logic_error("a uniform size's guest takes one slot of one chunk");
             std::array<metal::MetalBuffer, 3> views;
             for (size_t plane = 0; plane < 3; ++plane) {
-              const uint64_t offset = geometry.inSlot[view.layoutIndex][z][plane];
-              const uint64_t span = count * size.slotBytes;
-              if (offset < span) views[plane] = backend.view(impl.staging, base + offset, span - offset);
+              const uint64_t planeBytes = view.layout[z].planes[plane];
+              if (planeBytes) views[plane] = backend.view(impl.staging, at, planeBytes);
+              at += alignWeightOffset(planeBytes);
             }
             if (!views[1]) views[1] = views[2];
             planes[v].insert(planes[v].end(), views.begin(), views.end());
             continue;
           }
           std::array<metal::MetalBuffer, 3> views;
-          uint64_t end = at;
           for (size_t plane = 0; plane < 3; ++plane) {
             const uint64_t planeBytes = view.layout[z].planes[plane];
             if (planeBytes) views[plane] = backend.view(impl.staging, at + from * planeBytes, count * planeBytes);
-            end += alignWeightOffset(geometry.guests * planeBytes);
+            at += alignWeightOffset(geometry.guests * planeBytes);
           }
-          (void)end;
           if (!views[1]) views[1] = views[2];
           planes[v].insert(planes[v].end(), views.begin(), views.end());
         }
