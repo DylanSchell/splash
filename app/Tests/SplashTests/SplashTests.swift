@@ -1071,7 +1071,7 @@ struct AppStateTests {
         let installer = fake.root.appending(path: "install/models.py")
         try """
         import json, shutil, sys
-        if sys.argv[-1] != "remove" or sys.argv[-2] != "a/b":
+        if sys.argv[-1] != "remove" or sys.argv[sys.argv.index("--model") + 1] != "a/b":
             sys.exit(2)
         shutil.rmtree("\(textOnly.path)")
         print(json.dumps({"event": "removed", "bytes": 1}), flush=True)

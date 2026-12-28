@@ -101,6 +101,7 @@ struct FakeRuntime {
         let state = AppState(runtime: runtime, folders: .init(logs: root, chats: chats), keychain: keychain,
                              defaults: .kept(in: root), shell: { .bare(cache: cache) })
         state.freeSpace = { _ in 1_000_000_000_000 }
+        state.refresh()
         return state
     }
 }
