@@ -70,6 +70,8 @@ public:
   // Module names omit the tensor suffix, e.g. ".tq_words".
   [[nodiscard]] const OqhProjection *oqh(std::string_view module) const noexcept;
   [[nodiscard]] std::vector<std::string> names(std::string_view prefix) const;
+  // Hashes the open shards using bounded reads; does not reopen their paths.
+  [[nodiscard]] std::string contentDigest(const std::function<void()> &checkCancelled = {}) const;
   void checkUnchanged() const;
   // Its files' sizes, and how its reads reach them from here on (WeightSource).
   [[nodiscard]] uint64_t bytes() const noexcept;

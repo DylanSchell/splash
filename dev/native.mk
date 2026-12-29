@@ -66,6 +66,7 @@ $(METAL_TEST_ENV) $T/lora-projection $(LIB)
 $(METAL_TEST_ENV) $T/lora-peft $(LIB)
 $T/lora-peft $(LIB) muse
 $T/lora-peft $(LIB) formats
+$(METAL_TEST_ENV) $T/saved-lora-modules $(LIB)
 $(METAL_TEST_ENV) $T/ane-ffn $(LIB) kernels
 $T/ane-ffn $(LIB) split
 $T/ane-ffn $(LIB) faults
@@ -267,7 +268,8 @@ $T/trellis: dev/tests/engine/trellis_test.mm $(LIB)
 $T/trellis-linear: dev/tests/engine/trellis_linear_test.mm $(LIB)
 $T/trellis-moe: dev/tests/engine/trellis_moe_test.cpp $(LIB)
 $T/lora-projection: dev/tests/engine/lora_projection_test.mm $(LIB)
-$T/lora-peft: dev/tests/engine/lora_peft_test.mm $(LIB)
+$T/lora-peft: dev/tests/engine/lora_peft_test.mm dev/tests/engine/ProtocolPeer.cpp $(LIB)
+$T/saved-lora-modules: dev/tests/engine/saved_lora_modules_test.mm $(LIB)
 $T/ane-ffn: dev/tests/engine/ane_ffn_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/ane-mixers: dev/tests/engine/ane_mixers_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(LIB)
 $T/overlap: dev/tests/engine/overlap_test.mm $(ENGINE_INSTRUMENTED_ANE_OBJECT) $(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) $(LIB)

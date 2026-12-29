@@ -81,6 +81,7 @@ struct LoadedModel final {
   uint64_t draftScratchBytes = 0;
   VisionTowerWeights vision;
   std::string manifestFingerprintSha256;
+  std::string targetBaseFingerprint;
 
   [[nodiscard]] const std::string &name() const noexcept {
     return descriptor.name;

@@ -61,7 +61,8 @@ StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept 
 namespace {
 
 TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
-                         const ModelDescriptor &descriptor, const ModelLoadOptions &options, uint64_t loanBytes = 0) {
+                         const ModelDescriptor &descriptor, const ModelLoadOptions &options,
+                         std::string *baseFingerprint = nullptr, bool geometryOnly = false, uint64_t loanBytes = 0) {
   ExpertStoreOptions experts{.memoryBytes = options.expertMemoryBytes,
                              .lentBytes = options.expertLentBytes,
                              .floorShare = options.expertFloorShare,
@@ -73,7 +74,6 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
   // Lent memory comes and goes in eighths: a claim takes little more than it needs.
   if (experts.lentBytes)
     experts.elasticChunkBytes = std::min(kExpertElasticChunkBytes, experts.lentBytes / 8);
-  // Two row groups take longer from split planes. A step of many lanes holds about four rows of each, or its block.
   const uint32_t laneRows = options.verifyRows == VerifyRows::All ? ExecutionLimits::draftQueryRows : 4;
   const bool splitHead = options.lanes * laneRows <= ops::kMatrixGroupRows;
   TargetWeights target = std::visit(
@@ -101,8 +101,14 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
         throw std::invalid_argument("unknown target source");
       },
       descriptor.target);
+  const std::string &fingerprint = std::visit(
+      [](const auto &weights) -> const std::string & { return weights.manifestFingerprintSha256; }, target);
+  if (descriptor.lora && checkRequestAdapter(descriptor, root / "lora", fingerprint) != *descriptor.lora)
+    throw std::invalid_argument("LoRA adapter configuration changed while loading the target");
+  if (baseFingerprint) *baseFingerprint = fingerprint;
+  // The root's LoRA adapter updates the projections it names (model/LoraAdapter.hpp).
   if (descriptor.lora)
-    std::visit([&](auto &weights) { attachLoraAdapter(backend, weights, root / "lora", *descriptor.lora); }, target);
+    std::visit([&](auto &weights) { attachLoraAdapter(backend, weights, root / "lora", *descriptor.lora, geometryOnly); }, target);
   return target;
 }
 
@@ -114,10 +120,9 @@ LoadedModel plannedTarget(metal::MetalBackend &backend, const std::filesystem::p
   if (!descriptor.valid()) throw std::invalid_argument("model descriptor is invalid");
   LoadedModel result;
   result.descriptor = descriptor;
-  // Released before the first image, which only reserves the images' load.
   result.images = std::make_shared<WeightImages>(backend, descriptor.sourceIdentity);
   result.images->release();
-  result.target = loadTarget(backend, *result.images, root, descriptor, options);
+  result.target = loadTarget(backend, *result.images, root, descriptor, options, &result.targetBaseFingerprint, true);
   // DSpark's scratch is its own (DSparkDraft::scratchBytes), which its
   // weights size: read them here so a plan before the load counts it.
   if (operators && descriptor.draft.dspark()) {
@@ -159,8 +164,12 @@ static LoadedModel loadPlannedModel(metal::MetalBackend &backend,
   std::optional<DraftCheckpointLoader> draft;
   if (result.descriptor.draft.dflash())
     draft.emplace(backend, images, root / "draft", result.descriptor.draft);
-  result.target =
-      loadTarget(backend, images, root, result.descriptor, options, vision ? vision->imagePlan().bytes : 0);
+  if (result.descriptor.lora)
+    static_cast<void>(loraAdapterBytes(root / "lora", *result.descriptor.lora,
+                                       std::visit([](const auto &layout) { return loraTargetShapes(layout); },
+                                                  result.descriptor.target)));
+  result.target = loadTarget(backend, images, root, result.descriptor, options, &result.targetBaseFingerprint,
+                             false, vision ? vision->imagePlan().bytes : 0);
   const ExpertStore *experts = result.expertStore();
   if (experts)
     std::visit([&](auto &weights) { weights.actualAllocatedBytes -= experts->stats().loanBytes; }, result.target);

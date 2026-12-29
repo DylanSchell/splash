@@ -34,6 +34,7 @@ from . import (
     generation_jobs,
     json_codec,
     multipart,
+    request_fields,
     serve_options,
     serve_record,
     unix_socket,
@@ -64,7 +65,7 @@ from .errors import (
     field_error,
     remaining_request_time,
 )
-from .frontend import Frontend
+from .frontend import Frontend, RequestModelFrontend
 from .http_security import (
     OriginRefused,
     RefusedOriginLog,
@@ -81,7 +82,13 @@ from .latency import RequestLatency
 from .metrics import prometheus_metrics
 from .origins import ANY_ORIGIN
 from .output import OutputReader, rejected_calls_line, validate_response_content
-from .protocol import LEAST_GPU_SHARE_PERCENT, MAX_IMAGE_SPANS
+from .protocol import (
+    LEAST_GPU_SHARE_PERCENT,
+    MAX_ADAPTER_NAME_BYTES,
+    MAX_ADAPTER_PATH_BYTES,
+    MAX_IMAGE_SPANS,
+    AdapterCommandKind,
+)
 from .thinking import ThinkingCodec, ThinkingKeyError, load_thinking_key
 from .tokenization import load_tokenizer
 
@@ -171,13 +178,19 @@ class Route:
     public: bool = False
     # The gate of FrontendServer that a POST's requests hold slots of, and that
     # may refuse them (FrontendServer.refusal): "token_counts" for those answered
-    # from the prompt alone, and "media" for pictures and videos, which may come as
-    # forms, as those hold files (multipart.py). Both need no engine.
+    # from the prompt alone, "adapter_controls" for adapter mutations, which have
+    # their own bounded admission, and "media" for pictures and videos, which may
+    # come as forms, as those hold files (multipart.py). None of the three needs
+    # the engine.
     gate: str = "requests"
     # Whether it takes no fields: a request carries no body or an empty JSON
     # object.
     fieldless: bool = False
-    # A header that carries a fresh request id on every answer; TypeSafe's SDK reads it.
+    # This route prepares native generation or scoring jobs.
+    adapter_selection: bool = False
+    # A header that gives every answer on its path, by any method and errors
+    # too, a fresh request id: TypeSafe's SDK reads one on the routes it
+    # calls.
     request_id_header: str | None = None
 
 
@@ -322,7 +335,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     @property
     def app(self):
-        return self.server.app
+        return getattr(self, "_request_app", None) or self.server.app
 
     @property
     def route(self):
@@ -338,6 +351,12 @@ class FrontendHandler(BaseHTTPRequestHandler):
         return path_errors(self.route)
 
     def end_headers(self):
+        if (
+            self.command in ("GET", "HEAD")
+            and self.server.lora_root is not None
+            and (self.route == "/v1/models" or _MODEL_PATH.fullmatch(self.route))
+        ):
+            self.send_header("Cache-Control", "no-store")
         # Browsers hide a cross-origin response, errors included, unless it names the
         # page's origin; CORS also hides the retry and authentication hints by default.
         if self._allow_origin is not None:
@@ -351,7 +370,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
     def _send(self, status, data, content_type, retry_after=1):
         self.send_response(status)
-        if status in RETRY_STATUSES:
+        if status in RETRY_STATUSES and retry_after is not None:
             self.send_header("Retry-After", str(retry_after))
         if status == 401:
             self.send_header("WWW-Authenticate", "Bearer")
@@ -570,6 +589,116 @@ class FrontendHandler(BaseHTTPRequestHandler):
     def _get_status(self):
         self.send_json(200, self.server.status())
 
+    def _adapter_root(self):
+        root = self.server.lora_root
+        if root is None:
+            raise APIError(404, "adapter management is not enabled", "not_found")
+        if self.connection.family != socket.AF_UNIX:
+            try:
+                loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
+            except ValueError:
+                loopback = False
+            if not loopback:
+                raise APIError(403, "adapter management requires a loopback client")
+        return root
+
+    def _adapter_command(self, operation, name="", path="", lease=0):
+        result = self.app.backend.adapter_command(
+            operation, name, path, timeout=30.0, lease=lease
+        )
+        if "error" in result:
+            raise APIError(400, str(result["error"]))
+        return result
+
+    def _get_adapters(self):
+        try:
+            self._adapter_root()
+            self.send_json(200, self._adapter_command(AdapterCommandKind.LIST))
+        except APIError as error:
+            self.safe_error(error)
+
+    def _post_adapter(self, body, deadline):
+        root = self._adapter_root()
+        if set(body) != {"name", "path"}:
+            raise APIError(400, "name and path are required")
+        name = self._adapter_name(body)
+        if name in self.app.model_names:
+            raise APIError(400, "adapter alias conflicts with a served model ID")
+        try:
+            serve_options.parse_served_model_name(name)
+        except argparse.ArgumentTypeError as error:
+            raise APIError(400, str(error)) from None
+        path = body["path"]
+        if not isinstance(path, str) or not path or "\x00" in path:
+            raise APIError(400, "path must be a non-empty relative path")
+        relative = Path(path)
+        if relative.is_absolute():
+            raise APIError(400, "path must be a relative path under --lora-root")
+        try:
+            resolved = (root / relative).resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            raise APIError(
+                400, "adapter path must name an existing directory"
+            ) from None
+        if not resolved.is_relative_to(root) or not resolved.is_dir():
+            raise APIError(400, "adapter path must name a directory under --lora-root")
+        try:
+            path_bytes = str(resolved).encode("utf-8")
+        except UnicodeEncodeError:
+            raise APIError(400, "adapter path must be valid UTF-8") from None
+        if len(path_bytes) > MAX_ADAPTER_PATH_BYTES:
+            raise APIError(400, "adapter path exceeds the path byte limit")
+        # Only an extended tokenizer needs a second round trip. The engine
+        # holds the exact prepared version, leaving the old alias selectable.
+        validation = secrets.randbits(64) or 1
+        result = self._adapter_command(
+            AdapterCommandKind.REGISTER, name, str(resolved), validation
+        )
+        if result.get("added_tokens"):
+            validated = False
+            try:
+                self.app.for_adapter_tokens(result)
+                validated = True
+            except (ValueError, RuntimeError) as error:
+                raise APIError(
+                    400, f"incompatible adapter tokenizer: {error}"
+                ) from error
+            finally:
+                if not validated:
+                    try:
+                        self.app.backend.adapter_command(
+                            AdapterCommandKind.ABORT, lease=validation
+                        )
+                    except (APIError, ConnectionResetError):
+                        # The pending version also expires at its original deadline.
+                        pass
+            result = self._adapter_command(AdapterCommandKind.COMMIT, lease=validation)
+        self.send_json(200, result)
+
+    @staticmethod
+    def _adapter_name(body):
+        name = body.get("name")
+        if not isinstance(name, str) or not name or name == "base" or "\x00" in name:
+            raise APIError(
+                400, "name must be a non-empty adapter alias other than base"
+            )
+        try:
+            encoded = name.encode("utf-8")
+        except UnicodeEncodeError:
+            raise APIError(400, "name must be valid UTF-8") from None
+        if len(encoded) > MAX_ADAPTER_NAME_BYTES:
+            raise APIError(400, "name exceeds the adapter name byte limit")
+        return name
+
+    def _post_adapter_unload(self, body, deadline):
+        self._adapter_root()
+        if set(body) != {"name"}:
+            raise APIError(400, "name is required")
+        self.send_json(
+            200,
+            self._adapter_command(AdapterCommandKind.UNLOAD, self._adapter_name(body)),
+        )
+
     def _get_metrics(self):
         self._send(
             200,
@@ -577,7 +706,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
             "text/plain; version=0.0.4; charset=utf-8",
         )
 
-    def _models(self):
+    def _models(self, *, include_adapters=True):
+        names = dict.fromkeys(self.app.model_names)
+        if include_adapters and self.server.lora_root is not None:
+            aliases = self._adapter_command(AdapterCommandKind.LIST)["adapters"]
+            names.update(dict.fromkeys(entry["name"] for entry in aliases))
         return [
             {
                 "id": name,
@@ -596,7 +729,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
                     else {}
                 ),
             }
-            for name in self.app.model_names
+            for name in names
         ]
 
     def _generation_models(self):
@@ -619,18 +752,23 @@ class FrontendHandler(BaseHTTPRequestHandler):
         }
 
     def _get_models(self):
-        models = self._models()
-        self.send_json(
-            200,
-            {
-                "object": "list",
-                "data": models + self._generation_models(),
-                "models": dialects.scoring.typed_models(models),
-            },
-        )
+        try:
+            models = self._models()
+            self.send_json(
+                200,
+                {
+                    "object": "list",
+                    "data": models + self._generation_models(),
+                    "models": dialects.scoring.typed_models(models),
+                },
+            )
+        except APIError as error:
+            self.safe_error(error)
 
     def _get_model(self, name):
-        models = self._models() + self._generation_models()
+        models = self._models(
+            include_adapters=name not in self.app.model_names
+        ) + self._generation_models()
         model = next((item for item in models if item["id"] == name), None)
         if model is None:
             raise APIError(404, "model not found", "model_not_found")
@@ -660,6 +798,10 @@ class FrontendHandler(BaseHTTPRequestHandler):
             )
             return
         self._body_reservation = None
+        self._adapter_lease = 0
+        self._adapter_generation = None
+        self._adapter_version = ""
+        self._request_app = None
         try:
             generation = self._serve(route, started_at)
             if generation is not None:
@@ -683,17 +825,32 @@ class FrontendHandler(BaseHTTPRequestHandler):
             error = APIError(500, "internal server error", "internal_server_error")
             self.safe_error(error, log=False)
         finally:
-            if self._body_reservation is not None:
-                self._body_reservation.release()
-                self._body_reservation = None
-            # Drop the job now: freeing it returns the input it retains, and the handler
-            # lives on while finish() drains an upload.
-            self._submitted = None
-            admission.release()
-            if route.gate != "media":
-                # A picture takes from seconds to minutes, and waits for others.
-                seconds = time.monotonic() - started_at
-                self.app.latencies.observe("http_request", seconds)
+            try:
+                if self._adapter_lease:
+                    try:
+                        self.server.app.backend.adapter_command(
+                            AdapterCommandKind.RELEASE,
+                            timeout=5.0,
+                            lease=self._adapter_lease,
+                            generation=self._adapter_generation,
+                        )
+                    except (APIError, ConnectionResetError):
+                        # The generation may already have ended.
+                        pass
+            finally:
+                self._adapter_lease = 0
+                self._request_app = None
+                if self._body_reservation is not None:
+                    self._body_reservation.release()
+                    self._body_reservation = None
+                # Drop the job now: freeing it returns the input it retains, and the handler
+                # lives on while finish() drains an upload.
+                self._submitted = None
+                admission.release()
+                if route.gate != "media":
+                    # A picture takes from seconds to minutes, and waits for others.
+                    seconds = time.monotonic() - started_at
+                    self.app.latencies.observe("http_request", seconds)
 
     def _serve(self, route, started_at):
         """Answer, or return the prepared job and what answers with its output."""
@@ -709,7 +866,62 @@ class FrontendHandler(BaseHTTPRequestHandler):
             body = {key: value for key, value in body.items() if value is not None}
             if route.fieldless and body:
                 raise APIError(400, "this endpoint takes no fields")
-        return route.handler(self, body, self.app.request_deadline(body, started_at))
+        deadline = self.app.request_deadline(body, started_at)
+        if route.adapter_selection:
+            adapter = request_fields.lora_adapter(body)
+            model = body.get("model")
+            selected_model = None
+            if isinstance(model, str) and not self.server.app.accepts_model(model):
+                if model == "base" or self.server.lora_root is None:
+                    raise APIError(404, f"model {model} not found", "model_not_found")
+                try:
+                    request_fields.lora_adapter({"lora_adapter": model})
+                except APIError:
+                    raise APIError(
+                        404, f"model {model} not found", "model_not_found"
+                    ) from None
+                if adapter and adapter != model:
+                    raise APIError(
+                        400, "model and lora_adapter select different adapters"
+                    )
+                adapter = selected_model = model
+            if adapter != "base" and (adapter or self.server.startup_adapter):
+                remaining = remaining_request_time(deadline)
+                expiry = (
+                    min(0xFFFFFFFFFFFFFFFF, int((time.time() + remaining) * 1_000_000))
+                    if math.isfinite(remaining)
+                    else 0xFFFFFFFFFFFFFFFF
+                )
+                self._adapter_lease = secrets.randbits(64) or 1
+                self._adapter_generation = (
+                    self.server.app.backend.runtime.restart_count + 1
+                )
+                result = self.server.app.backend.adapter_command(
+                    AdapterCommandKind.PIN,
+                    adapter,
+                    timeout=min(30.0, remaining),
+                    lease=self._adapter_lease,
+                    expiry_unix_micros=expiry,
+                    generation=self._adapter_generation,
+                    request_deadline=deadline,
+                )
+                if "error" in result:
+                    # A definitive refusal created no lease. A duplicate ID
+                    # still belongs to its original request.
+                    self._adapter_lease = 0
+                    remaining_request_time(deadline)
+                    if selected_model is not None and str(result["error"]).startswith(
+                        "unknown adapter: "
+                    ):
+                        raise APIError(
+                            404, f"model {model} not found", "model_not_found"
+                        )
+                    raise APIError(400, str(result["error"]))
+                self._adapter_version = result.get("version", "")
+                self._request_app = self.server.app.for_adapter_tokens(result)
+            if selected_model is not None:
+                self._request_app = RequestModelFrontend(self.app, selected_model)
+        return route.handler(self, body, deadline)
 
     def _generate(self, job, respond, started_at):
         """The input bytes stay reserved only for what the job retains."""
@@ -724,6 +936,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
         remaining_request_time(job.deadline)
         if self.client_disconnected():
             raise ConnectionResetError("client disconnected before submission")
+        if getattr(self, "_adapter_lease", 0):
+            job.adapter = ""
+            job.adapter_lease = self._adapter_lease
+            job.adapter_version = self._adapter_version
+            job.tokenizer = self.app.tokenizer
         self.app.backend.submit(job)
         self._submitted = job
 
@@ -1029,6 +1246,13 @@ ROUTES = {
     ("GET", "/health"): Route(FrontendHandler._get_health, public=True),
     ("GET", "/ready"): Route(FrontendHandler._get_ready, public=True),
     ("GET", "/status"): Route(FrontendHandler._get_status),
+    ("GET", "/v1/adapters"): Route(FrontendHandler._get_adapters),
+    ("POST", "/v1/adapters"): Route(
+        FrontendHandler._post_adapter, gate="adapter_controls"
+    ),
+    ("POST", "/v1/adapters/unload"): Route(
+        FrontendHandler._post_adapter_unload, gate="adapter_controls"
+    ),
     ("GET", "/metrics"): Route(FrontendHandler._get_metrics),
     ("GET", dialects.responses.RESPONSE_PATH): Route(dialects.responses.get),
     ("DELETE", dialects.responses.RESPONSE_PATH): Route(dialects.responses.delete),
@@ -1039,28 +1263,40 @@ ROUTES = {
     ("GET", _MODEL_PATH): Route(
         FrontendHandler._get_model, request_id_header=dialects.scoring.REQUEST_ID_HEADER
     ),
-    ("POST", "/v1/chat/completions"): Route(dialects.openai.post_chat),
-    ("POST", "/v1/chat/completions/count_tokens"): Route(
-        dialects.openai.post_chat_count_tokens, gate="token_counts"
+    ("POST", "/v1/chat/completions"): Route(
+        dialects.openai.post_chat, adapter_selection=True
     ),
-    ("POST", "/v1/completions"): Route(dialects.openai.post_completion),
-    ("POST", "/v1/responses"): Route(dialects.responses.post),
+    ("POST", "/v1/chat/completions/count_tokens"): Route(
+        dialects.openai.post_chat_count_tokens, gate="token_counts", adapter_selection=True
+    ),
+    ("POST", "/v1/completions"): Route(
+        dialects.openai.post_completion, adapter_selection=True
+    ),
+    ("POST", "/v1/responses"): Route(dialects.responses.post, adapter_selection=True),
     ("POST", "/v1/messages"): Route(
-        dialects.anthropic.post_messages, dialects.anthropic.ERRORS
+        dialects.anthropic.post_messages,
+        dialects.anthropic.ERRORS,
+        adapter_selection=True,
     ),
     ("POST", "/v1/messages/count_tokens"): Route(
         dialects.anthropic.post_count_tokens,
         dialects.anthropic.ERRORS,
         gate="token_counts",
+        adapter_selection=True,
     ),
-    ("POST", "/tokenize"): Route(FrontendHandler._post_tokenize, gate="token_counts"),
+    ("POST", "/tokenize"): Route(
+        FrontendHandler._post_tokenize, gate="token_counts", adapter_selection=True
+    ),
     ("POST", "/apply-template"): Route(
-        FrontendHandler._post_apply_template, gate="token_counts"
+        FrontendHandler._post_apply_template, gate="token_counts", adapter_selection=True
     ),
-    ("POST", "/v1/judgments"): Route(dialects.scoring.post_judgments),
+    ("POST", "/v1/judgments"): Route(
+        dialects.scoring.post_judgments, adapter_selection=True
+    ),
     ("POST", "/v1/systemone"): Route(
         dialects.scoring.post_systemone,
         dialects.scoring.ERRORS,
+        adapter_selection=True,
         request_id_header=dialects.scoring.REQUEST_ID_HEADER,
     ),
     ("POST", "/v1/images/generations"): Route(
@@ -1115,8 +1351,13 @@ class FrontendServer(HTTPServer):
     request_queue_size = 2048
     # Apart from the generation capacity, to serve control requests under load.
     control_connection_capacity = 64
-    # Answered connections that wait for their clients to close. Closing at once would
-    # reset a client that is still sending, before it reads its 503.
+    adapter_control_capacity = 4
+    # Answered connections, refused or served, that wait at once, on one
+    # thread, for their clients to close. A burst refuses all that arrive
+    # while every slot is held, and a client that sends its request after
+    # its connection closed is reset before it reads the 503, so enough
+    # linger for a burst well beyond the kernel's queue, within the
+    # descriptors the server raises its limit to.
     answered_connection_capacity = 1024
 
     def __init__(
@@ -1131,6 +1372,7 @@ class FrontendServer(HTTPServer):
         max_request_bytes=serve_options.DEFAULT_MAX_REQUEST_BYTES,
         allowed_origins=(),
         routes=ROUTES,
+        lora_root=None,
     ):
         self.max_request_bytes = max_request_bytes
         self.request_bodies = HttpAdmission(
@@ -1139,6 +1381,8 @@ class FrontendServer(HTTPServer):
         self.api_key = api_key
         self.webui = webui
         self.routes = routes
+        self.lora_root = lora_root
+        self.startup_adapter = False
         path = unix_socket.path(address[0])
         if path is not None:
             self.address_family = socket.AF_UNIX
@@ -1165,6 +1409,7 @@ class FrontendServer(HTTPServer):
         # A request for a picture holds one until that is made, and as many are
         # left for others to ask.
         self.media = HttpAdmission(2 * generation_jobs.MAX_WAITING)
+        self.adapter_controls = HttpAdmission(self.adapter_control_capacity)
         self.connections = ConnectionSlots(
             request_capacity + self.control_connection_capacity,
             self._serve_connection,
@@ -1474,8 +1719,7 @@ def main():
             _stop_with(int(app))
         _raise_descriptor_limit()
         admitted = serve_options.queue_size(args)
-        # Before loading, so that a duplicate server fails early; the kernel holds the
-        # clients that connect until the server is ready.
+        # Bind before loading; the kernel holds clients until the server is ready.
         try:
             server = FrontendServer(
                 (args.host, args.port),
@@ -1486,6 +1730,7 @@ def main():
                 webui=not args.no_webui,
                 max_request_bytes=args.max_request_size,
                 allowed_origins=args.allowed_origin,
+                lora_root=args.lora_root,
             )
         except OSError as error:
             raise ListenError(f"unable to start HTTP server: {error}") from None
@@ -1656,6 +1901,7 @@ def main():
                 "Generation · "
                 + (", ".join(names) or "no model: splash generate installs one")
             )
+        server.startup_adapter = (model_root / "lora").exists()
         server.server_activate()
         # The app takes the server for ready from its record alone: one that
         # cannot say so has not started (serve_record).

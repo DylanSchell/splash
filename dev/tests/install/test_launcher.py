@@ -460,10 +460,11 @@ class LauncherTests(unittest.TestCase):
         # The desktop app offers every option of splash serve but those of one
         # model, those it sets itself, the effort of every request, --num-experts
         # (which it does not offer yet), those of images and videos, which it
-        # leaves to `splash create` and ComfyUI, and the routing prior, off until
-        # long sessions prove it, which it leaves to the command line. Check the app's
-        # table (LaunchOption.all, docs/package.md) both ways: a removed flag
-        # would fail every start, and a new one would never show.
+        # leaves to `splash create` and ComfyUI, the routing prior, off until
+        # long sessions prove it, which it leaves to the command line, and the
+        # adapter root, which it leaves to the command line and the adapters API.
+        # Check the app's table (LaunchOption.all, docs/package.md) both ways: a
+        # removed flag would fail every start, and a new one would never show.
         with (
             mock.patch("sys.stdout", io.StringIO()) as output,
             self.assertRaises(SystemExit),
@@ -479,6 +480,7 @@ class LauncherTests(unittest.TestCase):
             "--draft-revision",
             "--mmproj",
             "--lora",
+            "--lora-root",
             "--chat-template-file",
             "--reasoning-effort",
             "--num-experts",

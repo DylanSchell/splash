@@ -154,6 +154,7 @@ network access.
 | `--model-dir` | None | Serve a local GGUF file, or a folder with a GGUF or MLX model, without the Hub. See [local model files](models.md#local-model-files). |
 | `--mmproj` | None | A local GGUF's vision projector; needs `--model-dir`. |
 | `--lora` | None | A folder with a PEFT LoRA adapter to apply to the model. See [LoRA adapters](models.md#lora-adapters). |
+| `--lora-root` | None | Existing local directory enabling live adapter management; see [LoRA server configuration](lora.md). |
 | `--revision` | Default branch | The model's branch, tag or commit; a full commit stays fixed. See [revisions](#revisions). |
 | `--draft-model` | The family's own DFlash2 draft; DeepSeek-V4.1-Flash's DSpark drafter; none for a family without one | Another draft, a repository or a local folder; DeepSeek-V4.1-Flash's DSpark GGUF; or `none` to decode without a draft. See [drafts](models.md#drafts). |
 | `--draft-revision` | The draft's default branch | The draft's branch, tag or commit; a full commit stays fixed. |
