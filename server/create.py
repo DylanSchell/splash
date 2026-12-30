@@ -198,14 +198,14 @@ def post_fetch(exchange, body, deadline):
             end(fetch.process)
 
 
-def make_server(port):
+def make_server(port, allowed_hosts=()):
     """The server, which listens but serves nothing yet, and makes nothing before it
     is given its generation_jobs."""
     routes = {key: route for key, route in ROUTES.items() if key[1] in PATHS}
     routes["GET", "/"] = Route(get_page)
     routes["GET", "/create/models"] = Route(get_models)
     routes["POST", "/create/fetch"] = Route(post_fetch, gate="media")
-    return FrontendServer(("127.0.0.1", port), NoLanguageModel(), routes=routes)
+    return FrontendServer(("0.0.0.0", port), NoLanguageModel(), routes=routes, allowed_hosts=allowed_hosts)
 
 
 def stop(server):
@@ -238,6 +238,13 @@ def main(argv=None):
         help="the .safetensors LoRAs a request for an image or a video may "
         "name, by file name",
     )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="additional HTTP Host name to accept, e.g. 192.168.178.97 (repeatable)",
+    )
     args = parser.parse_args(argv)
     for number in STOP_SIGNALS:
         signal.signal(number, _interrupt)
@@ -246,7 +253,7 @@ def main(argv=None):
         # The launcher blocks them across its exec.
         signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
         try:
-            server = make_server(args.port)
+            server = make_server(args.port, allowed_hosts=args.allowed_host)
         except OSError as error:
             print_status(f"Error · cannot serve the page: {error}", error=True)
             return 1

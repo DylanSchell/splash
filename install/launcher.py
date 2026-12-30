@@ -735,6 +735,8 @@ def open_create(args):
             command.append(f"--generation-adapters={args.generation_adapters}")
         if args.no_browser:
             command.append("--no-browser")
+        for host in args.allowed_host:
+            command.append(f"--allowed-host={host}")
         _become(command, dict(os.environ, PYTHONPATH=str(ROOT)))
 
 
@@ -1040,6 +1042,13 @@ def parse_args(argv=None):
         "--no-browser",
         action="store_true",
         help="say where the page is, and open no browser",
+    )
+    create.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="additional HTTP Host name to accept, e.g. 192.168.178.97 (repeatable)",
     )
     commands.add_parser(
         "steps",
