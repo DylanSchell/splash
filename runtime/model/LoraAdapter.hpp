@@ -284,7 +284,7 @@ template <class Layer> [[nodiscard]] LoraLayerTargets loraLayerTargets(Layer &la
     targets.ffnHyperDown = &layer.ffnHyper.down;
     targets.ffnHyperUp = &layer.ffnHyper.up;
   }
-  if constexpr (requires { layer.indexer; })
+  if constexpr (requires { layer.indexer->query; layer.indexer->key; })
     if (layer.indexer) {
       targets.indexerQuery = &layer.indexer->query;
       targets.indexerKey = &layer.indexer->key;

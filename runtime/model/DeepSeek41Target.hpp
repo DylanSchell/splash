@@ -66,10 +66,6 @@ public:
   // hashes of them, which a host step of the command stages from the
   // tables' file before the step gathers them.
   void addVerifyInput(metal::CommandGraph &graph, const QwenVerifyInput &input) const override;
-  // The hidden rows are the final norm's of the last mix, which the head
-  // reads as they are.
-  void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer finalHidden,
-                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const override;
   // Each lane's rings and open groups after its retained rows, from the
   // step's latents and projections.
   void addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,

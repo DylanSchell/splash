@@ -1024,11 +1024,6 @@ std::vector<metal::MetalBuffer> DeepSeek41Target::addDecode(metal::CommandGraph 
   return {d.finalHidden};
 }
 
-void DeepSeek41Target::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden, metal::MetalBuffer,
-                                    metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch) const {
-  project(graph, std::move(hidden), vocabularyProjection(), std::move(logits), rows, scratch);
-}
-
 void DeepSeek41Target::addStateCommit(metal::CommandGraph &graph, QwenTargetCommitBuffers buffers,
                                       const ops::StepRows &step) const {
   QwenTarget::addStateCommit(graph, buffers, step);

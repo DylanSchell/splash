@@ -1758,7 +1758,6 @@ struct Runtime::Impl {
             [this, &entry](uint64_t logical) { return ropePosition(entry, logical); },
             decoderRowStart, adapterAt(entry, position)};
   }
-  }
 
   // The states captured before a sequence's last row; one at its end takes the state the sequence writes.
   static std::vector<QwenTargetStateCapture> insideStateCaptures(std::span<const PrefillStateCapture> captures,
