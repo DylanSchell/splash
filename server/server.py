@@ -1692,6 +1692,89 @@ def _start_failed(error):
     raise SystemExit(1) from None
 
 
+def _register_root_adapter(app, backend, root, child):
+    """Register one adapter directory found directly under --lora-root, replaying
+    the validation and registration sequence of FrontendHandler._post_adapter.
+    Returns None when the adapter is registered — and committed when it extends
+    the tokenizer — otherwise the reason it was skipped."""
+    name = child.name
+    if name == "base":
+        return "'base' is reserved for the unadapted model"
+    if name in app.model_names:
+        return "adapter alias conflicts with a served model ID"
+    try:
+        serve_options.parse_served_model_name(name)
+    except argparse.ArgumentTypeError as error:
+        return str(error)
+    try:
+        resolved = child.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return "adapter path must name an existing directory"
+    if not resolved.is_relative_to(root) or not resolved.is_dir():
+        return "adapter path must name a directory under --lora-root"
+    if len(str(resolved).encode("utf-8")) > MAX_ADAPTER_PATH_BYTES:
+        return "adapter path exceeds the path byte limit"
+    # Only an extended tokenizer needs the second round trip; the engine holds
+    # the prepared version and leaves the old alias selectable until COMMIT.
+    validation = secrets.randbits(64) or 1
+    result = backend.adapter_command(
+        AdapterCommandKind.REGISTER, name, str(resolved), timeout=30.0, lease=validation
+    )
+    if "error" in result:
+        return str(result["error"])
+    if result.get("added_tokens"):
+        try:
+            app.for_adapter_tokens(result)
+        except (ValueError, RuntimeError) as error:
+            with contextlib.suppress(Exception):
+                backend.adapter_command(AdapterCommandKind.ABORT, lease=validation)
+            return f"incompatible adapter tokenizer: {error}"
+        result = backend.adapter_command(
+            AdapterCommandKind.COMMIT, timeout=30.0, lease=validation
+        )
+        if "error" in result:
+            return str(result["error"])
+    return None
+
+
+def _load_root_adapters(app, backend, root):
+    """Build the engine's adapter registry from --lora-root at startup, so every
+    adapter directory directly under the root resolves as a model ID with no
+    management call and the registrations survive a restart. The engine prepares
+    one registration at a time, so adapters are registered in order. Best
+    effort: an unreadable, malformed or incompatible adapter is skipped with a
+    warning and never blocks startup."""
+    try:
+        root = root.resolve(strict=True)
+        children = sorted(root.iterdir())
+    except OSError as error:
+        print_status(f"LoRA · adapter root {root} is unreadable: {error}", error=True)
+        return
+    registered = []
+    skipped = []
+    for child in children:
+        if child.name.startswith("."):
+            continue
+        try:
+            if not child.is_dir() or not (child / "adapter_config.json").is_file():
+                continue
+            reason = _register_root_adapter(app, backend, root, child)
+            if reason is None:
+                registered.append(child.name)
+            else:
+                skipped.append(f"{child.name} ({reason})")
+        except Exception as error:  # one bad adapter must not stop the scan
+            skipped.append(f"{child.name} ({error})")
+    if not registered and not skipped:
+        return
+    notes = []
+    if registered:
+        notes.append("registered " + ", ".join(registered))
+    if skipped:
+        notes.append("skipped " + "; ".join(skipped))
+    print_status("LoRA · " + " · ".join(notes), error=bool(skipped) and not registered)
+
+
 def main():
     args = parse_args()
     server = None
@@ -1902,6 +1985,11 @@ def main():
                 + (", ".join(names) or "no model: splash generate installs one")
             )
         server.startup_adapter = (model_root / "lora").exists()
+        if args.lora_root is not None:
+            try:
+                _load_root_adapters(app, backend, args.lora_root)
+            except Exception as error:
+                print_status(f"LoRA · adapter scan failed: {error}", error=True)
         server.server_activate()
         # The app takes the server for ready from its record alone: one that
         # cannot say so has not started (serve_record).
