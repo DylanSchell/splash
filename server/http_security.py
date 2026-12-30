@@ -87,6 +87,18 @@ def socket_hosts(name):
     return {name[0].lower()} if isinstance(name, tuple) else set()
 
 
+def _matches_allowed_host(host, allowed_hosts):
+    """True if host matches any pattern in allowed_hosts, supporting *.suffix wildcards."""
+    if host in allowed_hosts:
+        return True
+    for pattern in allowed_hosts:
+        if pattern.startswith("*."):
+            suffix = pattern[1:]  # strip the leading '*', keep the '.suffix'
+            if host.endswith(suffix):
+                return True
+    return False
+
+
 def validate_headers(headers, allowed_hosts, allowed_origins):
     """Refuses a Host or Origin not served; gives Access-Control-Allow-Origin."""
     hosts = headers.get_all("Host", [])
@@ -97,7 +109,7 @@ def validate_headers(headers, allowed_hosts, allowed_origins):
         host, port = parse_authority(hosts[0])
     except ValueError:
         raise _forbidden("invalid Host header") from None
-    if host not in allowed_hosts:
+    if not _matches_allowed_host(host, allowed_hosts):
         # Keeps DNS-rebound pages out.
         raise _forbidden(
             f"Host {host} is not allowed; restart the server with "
