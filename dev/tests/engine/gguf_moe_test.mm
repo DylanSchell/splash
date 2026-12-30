@@ -2777,7 +2777,7 @@ void routerLora(MetalBackend &backend) {
         : std::vector<splash::ops::LinearLoraRows>{{1, nullptr}, {1, &scalarUpdate}, {1, nullptr}};
     CommandGraph graph;
     MoE::addRoutes(graph, inputBuffer, routerWeights, scalarWeights, {}, scores, selected, weights, rows,
-                   kShape, {FloatTile::Simdgroup}, routerOwners, scalarOwners);
+                   kShape, {FloatTile::Simdgroup}, {}, {}, routerOwners, scalarOwners);  // no prior or slot table
     static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
     const auto *experts = static_cast<const uint32_t *>(selected.contents());
     const auto *routing = static_cast<const float *>(weights.contents());

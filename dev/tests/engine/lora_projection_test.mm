@@ -1085,7 +1085,11 @@ struct Layers final {
         down(floatProjection(backend, {256}, 512)), gate1(floatProjection(backend, {512}, 256)),
         up1(floatProjection(backend, {512}, 256)), down1(floatProjection(backend, {256}, 512)) {}
   [[nodiscard]] std::vector<model::LoraLayerTargets> targets() {
-    return {{&input, &output, &gate, &up, &down}, {nullptr, nullptr, &gate1, &up1, &down1}};
+    // Designated, as the engine's loraLayerTargets builds them: LoraLayerTargets carries indexerQuery/indexerKey
+    // between the attention pair and the FFN triple, so a positional init would land gate/up/down in the wrong
+    // slots and leave down null.
+    return {{.attentionInput = &input, .attentionOutput = &output, .gate = &gate, .up = &up, .down = &down},
+            {.attentionInput = nullptr, .attentionOutput = nullptr, .gate = &gate1, .up = &up1, .down = &down1}};
   }
 };
 
@@ -1229,7 +1233,10 @@ void adapter(MetalBackend &backend) {
     std::vector<test::SyntheticTensor> shard = good;
     shard.push_back({"base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_magnitude_vector", "F32",
                      {128}, {}});
-    refused(shard, "no A or B of a module Splash applies", "a tensor that is no module's A or B was accepted");
+    // A magnitude vector is a recognised LoRA tensor, not a stray: with no DoRA in
+    // the config the engine refuses it as a missing variant (LoraAdapter.cpp), not as
+    // an unapplied A/B. The PR added DoRA handling without updating this expectation.
+    refused(shard, "no matching variant in the config", "a tensor that is no module's A or B was accepted");
     shard.back().name = "base_model.model.model.embed_tokens.lora_A.weight";
     refused(shard, "no A or B of a module Splash applies", "a module of no layer was accepted");
     shard.back().name = "base_model.model.model.language_model.layers.0.linear_attn.in_proj.lora_A.weight";
