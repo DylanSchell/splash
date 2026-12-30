@@ -88,13 +88,25 @@ def socket_hosts(name):
 
 
 def _matches_allowed_host(host, allowed_hosts):
-    """True if host matches any pattern in allowed_hosts, supporting *.suffix wildcards."""
+    """True if host matches any pattern in allowed_hosts.
+    
+    Supports:
+    - Exact matches: "example.com", "192.168.1.1"
+    - Domain wildcards: "*.example.com" matches any subdomain
+    - IP prefix wildcards: "192.168.*" or "10.0.1.*" matches the last octet
+    """
     if host in allowed_hosts:
         return True
     for pattern in allowed_hosts:
         if pattern.startswith("*."):
+            # Domain wildcard: *.example.com matches sub.example.com
             suffix = pattern[1:]  # strip the leading '*', keep the '.suffix'
             if host.endswith(suffix):
+                return True
+        elif pattern.endswith(".*"):
+            # IP prefix wildcard: 192.168.* or 10.0.1.*
+            prefix = pattern[:-1]  # strip the trailing '*', keep the '192.168.'
+            if host.startswith(prefix):
                 return True
     return False
 
