@@ -9,6 +9,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/AneFfn.h"
 #include "metal/abi/QuantFormat.h"
+#include "model/ModelPools.hpp"
 #include "ops/AneMixers.hpp"
 #include "ops/Linear.hpp"
 
@@ -201,8 +202,9 @@ double difference(const Model &model, uint32_t layer, const std::vector<uint16_t
 }
 
 std::unique_ptr<AneMixers> splitOf(MetalBackend &backend, const Model &model,
-                                   uint32_t minimumRows = AneMixers::kMinimumRows) {
-  return std::make_unique<AneMixers>(backend, model.layers(), minimumRows, std::function<bool()>{});
+                                   uint32_t minimumRows = AneMixers::kMinimumRows,
+                                   const std::vector<const Projection *> &outputs = {}) {
+  return std::make_unique<AneMixers>(backend, model.layers(), minimumRows, std::function<bool()>{}, outputs);
 }
 
 // Each format's weights rounded to fp16, from the planes' own row and input on, and nothing past them.
@@ -275,6 +277,38 @@ void computes(MetalBackend &backend, const Linear &linear) {
     if (turned.outputs[layer][1] != whole[layer]) fail("layer " + std::to_string(layer) + " differs as the second chunk");
   section("projections: the same bits in either chunk");
 
+  // The other side has surfaces, programs and lanes of its own but computes the same, in every chunk.
+  const auto sides = splitOf(backend, model, AneMixers::kMinimumRows, model.layers());
+  static_cast<void>(sides->begin(4 * kChunkRows));
+  CommandGraph graph;
+  std::array<MetalBuffer, AneMixers::kChunks> plain, added;
+  const uint32_t width = model.projections[1].outputSize, columns = filledColumns(model.projections[1]);
+  const uint64_t bytes = uint64_t{kChunkRows} * width * sizeof(uint16_t);
+  std::vector<uint16_t> residual(uint64_t{kChunkRows} * width);
+  for (uint16_t &value : residual) value = floatToBf16(std::normal_distribution<float>()(rng));
+  const MetalBuffer residuals = upload(backend, residual);
+  using Side = AneMixers::Side;
+  for (const bool adds : {false, true}) {
+    for (uint32_t chunk = 0; chunk < AneMixers::kChunks; ++chunk)
+      sides->hand(graph, 1, chunk, inputs[0], kChunkRows, Side::Output);
+    for (uint32_t chunk = 0; chunk < AneMixers::kChunks; ++chunk) {
+      MetalBuffer &to = (adds ? added : plain)[chunk] = test::sharedBuffer(backend, bytes);
+      sides->take(graph, chunk, to, Side::Output, adds ? residuals : MetalBuffer{});
+    }
+  }
+  if (!sides->finish(sides->commit(graph, {}).wait())) fail("the outputs' side: unusable: " + sides->reason());
+  for (uint32_t chunk = 0; chunk < AneMixers::kChunks; ++chunk) {
+    const uint16_t *one = contents<uint16_t>(plain[chunk]), *sum = contents<uint16_t>(added[chunk]);
+    for (uint64_t at = 0; at < residual.size(); ++at) {
+      if (at % width >= columns) continue;
+      if (one[at] != whole[1][at]) return fail("the outputs' side computes other bits than the inputs'");
+      const float value = bf16ToFloat(one[at]), exact = bf16ToFloat(residual[at]) + value;
+      if (std::fabs(bf16ToFloat(sum[at]) - exact) > 0x1p-7f * (std::fabs(exact) + std::fabs(value)))
+        return fail("a residual was not added");
+    }
+  }
+  section("projections: the same bits from the outputs' side in each of four chunks, added to a residual where given");
+
   Model silent = hybrid(backend);
   BlockWeights zeros;
   zeros.segments.push_back(QuantizedSegment::floats(768, kInputs, filled(backend, 768 * kInputs * sizeof(float), 0)));
@@ -291,6 +325,41 @@ void computes(MetalBackend &backend, const Linear &linear) {
   for (uint32_t layer = 1; layer < kLayers; ++layer)
     if (!restored.usable || restored.outputs[layer][0] != whole[layer]) fail("another output after a release");
   section("projections: a release and a restore change no bit");
+
+  // Between commands a request may take the split's memory, through the pool the ledger sees.
+  const std::unique_ptr<AneSplit> held = splitOf(backend, model, AneMixers::kMinimumRows, model.layers());
+  bool idle = false;
+  model::AneSplitPool pool(held, [&] { return idle; });
+  AneMixers &elastic = *held->mixers();
+  const auto allocated = [&] { return backend.refreshMemoryStats().allocatedBytes; };
+  const uint64_t before = allocated(), unit = held->elasticBytes(), own = held->allocatedBytes();
+  if (!unit || unit >= own) fail("the split counts none of its memory, or its status word too, as elastic");
+  if (pool.state().currentBytes != unit || pool.state().releaseUnitBytes != unit || pool.state().growUnitBytes)
+    fail("the pool does not hold the split's memory as one unit");
+  if (pool.release(1) != unit || before - allocated() != unit || held->allocatedBytes() != own - unit)
+    fail("the pool gave back other memory than it counts");
+  if (held->splits(2 * kChunkRows)) fail("a split without memory takes a command");
+  if (pool.state().currentBytes || pool.state().growUnitBytes != unit || pool.release(1))
+    fail("an empty pool gives memory, or does not grow back");
+  if (held->release()) fail("a split without memory unloaded its programs for idleness");
+  idle = true;
+  if (pool.state().growUnitBytes) fail("the split's memory comes back while the weights are released");
+  idle = false;
+  if (pool.grow([](uint64_t, const std::function<void()> &) { return metal::AllocationFailure::HostPressure; }) ||
+      !held->gaveBack() || held->retired())
+    fail("a refused growth changed the split");
+  uint64_t asked = 0;
+  if (!pool.grow([&](uint64_t wanted, const std::function<void()> &allocate) {
+        asked = wanted;
+        allocate();
+        return metal::AllocationResult{};
+      }) ||
+      asked != unit || allocated() != before || !held->splits(2 * kChunkRows))
+    fail("the split did not take its memory back");
+  const Forward regrown = forward(backend, linear, model, &elastic, inputs, {2048, 2048});
+  for (uint32_t layer = 1; layer < kLayers; ++layer)
+    if (!regrown.usable || regrown.outputs[layer][0] != whole[layer]) fail("another output once its memory came back");
+  section("projections: the split gives its memory back whole and takes it again, and no bit changes");
 
   const MetalBuffer normalized = normalizedRows(backend, kChunkRows),
                     projected = test::sharedBuffer(backend, uint64_t{kChunkRows} * 1088 * sizeof(uint16_t));
@@ -310,14 +379,12 @@ void takes(MetalBackend &backend) {
   };
   if (const char *reason = AneMixers::unsupported(model.layers())) fail(std::string("refused a hybrid: ") + reason);
   refuses({}, "no layers");
-  refuses(std::vector<const Projection *>(65, &model.projections[0]), "more layers than evaluations fit in flight");
-  if (AneMixers::unsupported(std::vector<const Projection *>(64, &model.projections[0]))) fail("refused 64 layers");
   Projection updated = model.projections[0];
   updated.lora.rank = 8;
   refuses({&updated, &model.projections[1]}, "a LoRA update");
   const Projection third = projection(backend, {{gguf_reference::Q80, 512}});
   refuses({&model.projections[0], &model.projections[1], &third}, "three widths");
-  section("takes: up to 64 layers of two widths, without LoRA updates");
+  section("takes: layers of two widths, without LoRA updates");
 
   const auto split = splitOf(backend, model, 1024);
   if (split->allocatedBytes() > AneMixers::plannedBytes(model.layers()) || !split->allocatedBytes())
@@ -332,9 +399,44 @@ void takes(MetalBackend &backend) {
     fail("cuts a command it does not take");
   section("takes: commands of its least rows to two chunks, in halves of whole tiles");
 
+  const auto longer = splitOf(backend, model, 1024, model.layers());
+  if (longer->allocatedBytes() > AneMixers::plannedBytes(model.layers(), model.layers()))
+    fail("the outputs take more than planned");
+  longer->setOutputRows(4096);
+  if (!longer->splits(AneMixers::kMaximumRows) || longer->splits(AneMixers::kMaximumRows + 1))
+    fail("takes other rows with the outputs than up to four chunks");
+  for (const auto [rows, chunks, first] :
+       {std::tuple{4095u, 2u, 2048u}, {4096u, 3u, 1376u}, {6144u, 3u, 2048u}, {6145u, 4u, 1568u}, {8192u, 4u, 2048u}})
+    if (longer->chunksOf(rows) != chunks || longer->firstStepRows(rows) != first)
+      fail(std::to_string(rows) + " rows run in " + std::to_string(longer->chunksOf(rows)) + " chunks from " +
+           std::to_string(longer->firstStepRows(rows)) + " rows");
+  // Lanes that end a chunk short of its room may take one more; two chunks take none.
+  if (!longer->takesChunks(6141, 4) || longer->takesChunks(6141, 5) || longer->takesChunks(6141, 2) ||
+      longer->takesChunks(4095, 3))
+    fail("takes other numbers of chunks than a command is cut into");
+  // Whatever rows the outputs serve from, no chunk passes the rows an arena holds.
+  for (const uint32_t least : {0u, 3072u, 4097u, 6000u, AneMixers::kMaximumRows, AneMixers::kMaximumRows + 1}) {
+    longer->setOutputRows(least);
+    for (uint32_t rows = longer->minimumRows(); longer->splits(rows); ++rows)
+      if (longer->firstStepRows(rows) > kChunkRows)
+        return fail("with the outputs from " + std::to_string(least) + " rows, " + std::to_string(rows) +
+                    " rows start with a chunk of " + std::to_string(longer->firstStepRows(rows)));
+  }
+  const std::vector<const Projection *> many(AneMixers::kMostOutputLayers + 1, &model.projections[0]);
+  if (AneMixers::unsupported(many)) fail("refused the inputs of many layers");
+  if (!AneMixers::unsupported(many, AneMixers::Side::Output))
+    fail("took more outputs than a command holds buffers for");
+  longer->setOutputRows(AneMixers::kMaximumRows + 1);
+  if (longer->splits(AneMixers::kPairRows + 1)) fail("takes more than two chunks without the outputs");
+  section("takes: with the outputs three or four chunks from the rows it is told");
+
   const std::vector<const Projection *> first{&model.projections[0]};
-  if (AneMixers::calibrationKey(model.layers()) == AneMixers::calibrationKey(first))
+  const Linear on(backend.capabilities(), Int8Activations::On, StepKind::Prefill),
+      off(backend.capabilities(), Int8Activations::Off, StepKind::Prefill);
+  if (AneMixers::calibrationKey(model.layers(), on) == AneMixers::calibrationKey(first, on))
     fail("two models share a calibration");
+  if (AneMixers::calibrationKey(model.layers(), on) == AneMixers::calibrationKey(model.layers(), off))
+    fail("int8 activations on and off share a calibration key");
   CommandGraph graph;
   const MetalBuffer rows = normalizedRows(backend, 512);
   static_cast<void>(split->begin(1024));

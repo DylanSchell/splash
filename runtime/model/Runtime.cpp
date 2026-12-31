@@ -24,6 +24,7 @@
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
+#include "ops/AneMixers.hpp"
 #include "ops/BlockIndexer.hpp"
 #include "ops/Linear.hpp"
 #include "ops/Lora.hpp"
@@ -1794,7 +1795,9 @@ struct Runtime::Impl {
       for (uint32_t offset = 0; offset < item.tokenCount;) {
         if (!room) {
           chunks.emplace_back();
-          room = kPrefillRows;
+          // The last takes what the others, in whole tiles of their lanes, left over.
+          const bool even = split && split->mixers() && chunks.size() < split->mixers()->chunksOf(rows);
+          room = even ? split->firstStepRows(rows) : kPrefillRows;
         }
         const uint32_t left = item.tokenCount - offset;
         const uint32_t partRows = split && split->ffn() ? std::min(room, left) : chunkPartRows(room, left);
@@ -2112,7 +2115,7 @@ struct Runtime::Impl {
   }
 
   // Encodes a prefill command, or the pass of it that runs `layers`. No part writes the lane's current cell, or the
-  // convolution or auxiliary state it reads; with one scratch cell, at most one lane's rows may run past a chunk.
+  // convolution or auxiliary state it reads.
   std::vector<PrefillOutput> encodePrefillGraph(CommandGraph &graph, std::span<const ModelBatchItem> items,
                                                 std::span<Request *> entries, SpilledKvReads &reads,
                                                 QwenPrefillLayers layers, ops::AneSplit *split) {
@@ -2123,8 +2126,8 @@ struct Runtime::Impl {
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> parts(lanes);
     for (uint32_t c = 0; c < chunks.size(); ++c)
       for (uint32_t s = 0; s < chunks[c].sequences.size(); ++s) parts[chunks[c].sequences[s].lane].push_back({c, s});
-    // The cell where each part leaves its convolution and auxiliary states: a state captured at its end, else by turns,
-    // from the lane's last part back, the lane's next cell and the group's.
+    // The cell where each part leaves its convolution and auxiliary states: a state captured at its end, else the
+    // group's between its chunk and the next, or the lane's next cell after the last part.
     std::vector<std::vector<const GdnParityBuffers *>> written(chunks.size());
     for (uint32_t c = 0; c < chunks.size(); ++c) written[c].resize(chunks[c].sequences.size());
     for (uint32_t lane = 0; lane < lanes; ++lane)
@@ -2132,7 +2135,7 @@ struct Runtime::Impl {
         const auto [c, s] = parts[lane][index];
         const PrefillSequence &sequence = chunks[c].sequences[s];
         const GdnParityBuffers *cell =
-            (parts[lane].size() - index) % 2 ? &states.next(entries[lane]->stateLane) : prefillArena->groupCell();
+            index + 1 == parts[lane].size() ? &states.next(entries[lane]->stateLane) : prefillArena->groupCell(c);
         if (!cell) throw std::logic_error("a prefill group has no scratch cell");
         for (const PrefillStateCapture &capture : sequence.stateCaptures)
           if (!capture.atEnd && capture.row == sequence.part.tokenCount)
@@ -5038,7 +5041,10 @@ std::vector<ops::SwiGluProjections> aneFfnLayers(const LoadedModel &model) {
       model.target);
 }
 
-std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model) {
+namespace {
+
+// `pick` gives a mixer's projection.
+template <class Pick> std::vector<const ops::Projection *> aneMixerProjections(const LoadedModel &model, Pick pick) {
   std::vector<const ops::Projection *> inputs;
   if (!std::visit([](const auto &layout) { return layout.ffnKind == QwenFfnKind::SparseMoe && layout.overlapsMixers; },
                   model.descriptor.target))
@@ -5046,8 +5052,8 @@ std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model) {
   std::visit(
       [&](const auto &weights) {
         const auto add = [&](const auto &layer) {
-          if constexpr (requires { std::visit([](const auto &mixer) { return &mixer.inputProjection; }, layer.mixer); })
-            inputs.push_back(std::visit([](const auto &mixer) { return &mixer.inputProjection; }, layer.mixer));
+          if constexpr (requires { std::visit(pick, layer.mixer); })
+            inputs.push_back(std::visit(pick, layer.mixer));
         };
         // A looped target applies some layers more than once.
         if constexpr (requires { weights.layout.loop(); }) {
@@ -5060,6 +5066,24 @@ std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model) {
       },
       model.target);
   return inputs;
+}
+
+} // namespace
+
+std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model) {
+  return aneMixerProjections(
+      model, [](const auto &mixer) -> decltype(static_cast<const ops::Projection *>(&mixer.inputProjection)) {
+        return &mixer.inputProjection;
+      });
+}
+
+std::vector<const ops::Projection *> aneMixerOutputs(const LoadedModel &model) {
+  std::vector<const ops::Projection *> outputs = aneMixerProjections(
+      model, [](const auto &mixer) -> decltype(static_cast<const ops::Projection *>(&mixer.outputProjection)) {
+        return &mixer.outputProjection;
+      });
+  if (ops::AneMixers::unsupported(outputs, ops::AneMixers::Side::Output)) outputs.clear();
+  return outputs;
 }
 
 void withPrefillArena(
