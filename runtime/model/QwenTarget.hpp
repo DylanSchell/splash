@@ -614,6 +614,9 @@ protected:
     uint32_t chunk = 0;
     // Whether the mixer input written next goes to the Neural Engine, which reads plain rows.
     bool handsInput = false;
+    // Whether the mixer's output projection goes there too, of layer `layer`: the mixer then ends with its rows.
+    bool handsOutput = false;
+    uint32_t layer = 0;
     uint32_t gdnLayer = 0;
     uint32_t attentionLayer = 0;
     // The layer's rows that something reads, ascending; empty for all. State writes run on every row, output on these.
@@ -702,8 +705,11 @@ protected:
       step.attentionLayer = geometry_.attentionLayersBefore(range.first);
       step.gdnLayer = range.first - step.attentionLayer;
     }
-    if (ops::AneMixers *const mixers = steps.size() == ops::AneMixers::kChunks ? steps.front().aneMixers : nullptr)
+    if (ops::AneMixers *const mixers = steps.front().aneMixers) {
+      if constexpr (requires { layers.addPrefillMixerRows(steps.front(), 0u); })
+        if (steps.size() > 2) return addStaggeredLayers(steps, layers, range, *mixers);
       return addOverlappedLayers(steps, layers, range, *mixers);
+    }
     // A full chunk's rows and the next's lie one after another in every tensor the expert passes bind.
     std::vector<Step> joined;
     std::vector<size_t> ends;
@@ -835,6 +841,59 @@ protected:
         }
       }
     return outputs;
+  }
+  // With the output projections there too a layer runs in two parts, up to its mixer's output projection and from there
+  // to the next mixer's input. Each chunk's first part is followed by the second part of the chunk before, so that the
+  // GPU has a part of another chunk to run beside each projection. The chunks' first parts of a layer keep their order,
+  // as each scans and attends from what the one before left. No part leaves anything in the scratch the chunks share.
+  template <class Step, class Layers>
+  [[nodiscard]] std::vector<metal::MetalBuffer> addStaggeredLayers(std::span<Step> steps, const Layers &layers,
+                                                                   QwenPrefillLayers range,
+                                                                   ops::AneMixers &mixers) const {
+    std::vector<metal::MetalBuffer> outputs(range.end == geometry_.layers ? steps.size() : 0);
+    // The second part, which begins by taking the mixer's output where the first handed it over.
+    const auto end = [&](Step &step, uint32_t index) {
+      layers.addPrefillFfnInput(step, index);
+      if (const ops::BlockMoeWeights *ffn = layers.moe(index)) {
+        ops::MoE::addRouting(step.graph, step.ffn, *ffn, *step.moe);
+        layers.addPrefillExperts(step, index);
+      }
+      layers.addPrefillLayerEnd(step, index);
+      if (index + 1 < range.end) {
+        step.handsInput = true;
+        layers.addPrefillMixerInput(step, index + 1);
+        mixers.hand(step.graph, index + 1, step.chunk, step.buffers.normalized, step.rows);
+      } else if (range.end == geometry_.layers) {
+        requireLayerPartition(step.gdnLayer, step.attentionLayer);
+        outputs[step.chunk] = layers.addPrefillEnd(step);
+      }
+    };
+    // The first layer's inputs: the GPU has nothing else to run beside the first two chunks', so those stay on it.
+    for (Step &step : steps) {
+      step.handsInput = step.chunk > 1;
+      layers.addPrefillMixerInput(step, range.first);
+      if (step.handsInput) mixers.hand(step.graph, range.first, step.chunk, step.buffers.normalized, step.rows);
+    }
+    Step *before = nullptr;
+    uint32_t beforeLayer = 0;
+    for (uint32_t index = range.first; index < range.end; ++index)
+      for (Step &step : steps) {
+        // The last layer may compute few rows alone, so its turns stay whole.
+        step.handsOutput = index + 1 < range.end;
+        step.layer = index;
+        layers.addPrefillMixerRows(step, index);
+        if (!step.handsOutput) end(step, index);
+        if (before) end(*before, beforeLayer);
+        before = step.handsOutput ? &step : nullptr;
+        beforeLayer = index;
+      }
+    return outputs;
+  }
+  // Writes the mixer's output rows where the Neural Engine projects them.
+  void takeMixerOutput(PrefillStep &step, const metal::MetalBuffer &output,
+                       const metal::MetalBuffer &residual = {}) const {
+    if (step.aneMixers && step.aneMixers->handed(step.chunk, ops::AneMixers::Side::Output))
+      step.aneMixers->take(step.graph, step.chunk, output, ops::AneMixers::Side::Output, residual);
   }
   // Throws unless the shared attention compiles the geometry's heads, KV layout, output gate and RoPE.
   void requireSharedAttention() const;

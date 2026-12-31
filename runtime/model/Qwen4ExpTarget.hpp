@@ -81,6 +81,9 @@ private:
   void addPrefillBegin(PrefillStep &step) const;
   void addPrefillMixerInput(PrefillStep &step, uint32_t index) const;
   void addPrefillLayer(PrefillStep &step, uint32_t index) const;
+  // The mixer's rows, and from there the FFN's input: two parts a staggered command runs apart.
+  void addPrefillMixerRows(PrefillStep &step, uint32_t index) const;
+  void addPrefillFfnInput(PrefillStep &step, uint32_t index) const;
   // The PLE history after capture.row rows of a sequence that starts at `rowBegin` of the scratch.
   void addCaptureHistory(metal::CommandGraph &graph, const Qwen4Scratch &scratch, uint32_t rowBegin,
                          metal::MetalBuffer auxiliaryIn, const QwenTargetStateCapture &capture) const;

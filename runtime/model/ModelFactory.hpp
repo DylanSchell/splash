@@ -182,6 +182,8 @@ loadModel(metal::MetalBackend &backend,
 // The input projection of each layer's mixer, in the order the layers run, of a MoE target whose layers may take
 // turns; else none.
 [[nodiscard]] std::vector<const ops::Projection *> aneMixerInputs(const LoadedModel &model);
+// The output projection of each layer's mixer, in the order the layers run, where the split takes them too; else none.
+[[nodiscard]] std::vector<const ops::Projection *> aneMixerOutputs(const LoadedModel &model);
 // Runs `use` on a prefill arena allocated for the call: a full chunk's dense FFN buffers and the two hidden rows.
 void withPrefillArena(
     metal::MetalBackend &backend, const LoadedModel &model, const ops::ExecutionPlans &operators, kv::Format format,
