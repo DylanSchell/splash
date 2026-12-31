@@ -250,3 +250,95 @@ the spread (SE 19-24) swamps it. Net: mixed/marginal — short TTFT gain,
 prefill under claim, replay slight regress. **Not committed**; the uncommitted
 changes were reverted and the tip stays at `8abc065d`. All requests ok
 (16/16, 3/3).
+
+## PR #1593 — MoE ANE output projections (INTEGRATED, benchmarked)
+
+Stacked on #1539 (already squashed into `experiments` as `ecf5b41f`).
+#1593 adds 7 commits on top of #1539's tip (`412e6278`), projecting MoE
+mixers' *output* projections on the Neural Engine too (not just inputs),
+with 3-4 chunk commands, per-boundary state cells, and elastic memory.
+
+### The obstacle: incompatible AneMixers architectures
+
+A direct cherry-pick (`73798b54^..2632d7d0`) applied 6 of 7 commits but hit
+**structural conflicts** in the core `ebd96339`: the fork's #1539 adaptation
+(`ecf5b41f`) had rewritten `AneMixers` to a **single-side, member-state**
+design, while #1593 needs the **two-side `Half`** design that projects mixer
+inputs AND outputs in a staggered 3-4 chunk schedule.
+
+| | Fork before (#1539 squash) | #1593 needs |
+|---|---|---|
+| State model | Member vars (`memory_`, `layers_`, ...) | `Half` struct, `std::array<Half, kSides> sides_` |
+| Sides | Input only | Input + Output (`Side::Input/Output`) |
+| Output projection | Not supported | `takeMixerOutput()`, `handsOutput`, `addStaggeredLayers()` |
+
+### The integration (worktree `/private/tmp/splash-1593-eval`, branch `eval/pr-1593`)
+
+Rather than merge, `AneMixers` was **rewritten** to the upstream two-side
+`Half` design and adapted to the fork's specifics:
+
+- **`AneMixers.{hpp,cpp}`**: wholesale port of `ebd96339`'s two-side design
+  (`kChunks` 4, dynamic `segmentsOf()`, `addStaggeredLayers`/`takeMixerOutput`,
+  elastic `freeElastic`/`allocateElastic`). The one fork adaptation: `bind()`
+  wraps the single output as `{&output, 1}` for the fork's span-output
+  `ane::Program::bind`.
+- **`AneSplit`**: `giveBack()`/`takeBack()` elastic pool (slice 1, `14b51a25`).
+- **`QwenTarget`/`Qwen4ExpTarget`**: `addPrefillLayer` split into
+  `addPrefillMixerRows` + `addPrefillFfnInput`; `handsOutput` hand-over
+  reconciled with the fork's LoRA `projectionInput()`/`addOwnedProjection()`.
+- **metal**: `ane_mixer_join` templated on `kAdds` (+`ane_mixer_join_residual`);
+  `CommandGraph::apart()`; `Handoff` `kLanes` 16 and re-raise of failed events.
+- **Calibration**: `outputRows` field, int8-activations in the key; the start
+  times both forms and keeps the rows from which each pays.
+- **Scheduler/Model/RuntimeArenas**: several prompts cross a command's chunks
+  (per-boundary group cells); `lanesPastChunk` rule gone.
+
+42 files, +1155/−352. **Built clean** (engine library + `splash` + metallib,
+`-Werror`) on M3 Ultra. Two commits: `14b51a25` (elastic hooks) and
+`01052824` (the integration).
+
+### Measured benefit — M3 Ultra, Qwen4-35B-A3B UD-Q4_K_XL, decode-profile
+
+GPU time of a cold prefill, fused, median of 3 cycles. "#1539" forces the
+outputs off (`--ane-output-rows 999999`); "#1593" is the default (outputs on
+from the calibrated 4097 rows).
+
+| tokens | GPU alone | #1539 | #1593 | #1593 vs GPU | #1593 vs #1539 |
+|---:|---:|---:|---:|---:|---:|
+| 2,048 | 777 ms | 655 ms | 654 ms | −15.8% | −0.2% |
+| 4,096 | 1,589 ms | 1,212 ms | 1,212 ms | −23.7% | 0.0% |
+| 8,192 | 3,238 ms | 2,488 ms | 2,164 ms | **−33.2%** | **−13.0%** |
+| 32,752 | 13,428 ms | 10,402 ms | 9,241 ms | **−31.2%** | **−11.2%** |
+
+These reproduce the PR's claims (−12-14% on top of #1539 at 8K; −31-35% vs
+GPU alone). At 2K/4K the outputs don't engage (a command stays at two chunks
+below the calibrated output-rows threshold), matching the PR's "at 2K nothing
+changes".
+
+### Correctness
+
+- Server log on start: *"Neural Engine mixers split for commands of 4096 rows
+  or more, with their outputs from 4097: 136.2 ms per 8192-row layer against
+  168.8 on the GPU alone, **0.14% from the GPU's projections** (calibrated in
+  12.7 s)."* — the output split is active and calibrated.
+- Generation sanity: coherent output on short and 4,042-token prompts (the
+  latter above the output threshold, exercising the multi-chunk path).
+- The decode-profile output digest differs from GPU-alone's, as the PR
+documents (fp16 + a different chunk cut; KL ~0.008-0.014, top token same at
+~96%). Not a correctness failure.
+
+### Verdict
+
+**INTEGRATED and benchmarked.** The benefit is real and reproduces the PR:
+−13% on top of #1539 at 8K, −33% vs GPU alone. Committed on `eval/pr-1593`
+(`14b51a25`, `01052824`), building clean. Not yet merged to `experiments`;
+the engine unit tests (`ane-mixers`, `overlap`, `ane-split-startup`,
+`handoff`, `engine-memory-rules`) were not run (repo rule: tests on request).
+
+Remaining before merging to `experiments`:
+1. Run the engine unit tests listed above.
+2. Confirm the DeepSeek-V4.1 target and the LoRA paths still behave (the
+   `handsOutput`/`projectionInput` reconciliation was reasoned, not run).
+3. Decide on the UD-Q4_K_XL vs the PR's Q8_0 baseline for the record.
+4. Port `2632d7d0` (elastic memory) on top.
+5. Re-run `decode-profile` and `overlap` benchmarks.
